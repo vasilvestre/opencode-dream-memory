@@ -68,6 +68,14 @@ If `opencode` is not on the systemd default `PATH`, write its directory to
 echo 'PATH=/opt/opencode/bin:/usr/local/bin:/usr/bin:/bin' > ~/.config/dream.env
 ```
 
+### Plugin only, from npm
+
+The plugin is published on its own. This installs no nightly job:
+
+```bash
+opencode plugin add @vasilvestre/opencode-dream-memory
+```
+
 ### From a clone instead
 
 ```bash
