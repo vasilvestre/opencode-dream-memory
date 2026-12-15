@@ -18,6 +18,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { makeLogger } from '@vasilvestre/opencode-plugin-kit';
 
 const HOME = process.env.DREAM_HOME || path.join(os.homedir(), 'dreams');
 
@@ -58,18 +59,20 @@ function read(file, max, label) {
 
 function memoryBlock(directory) {
   const parts = [read(path.join(HOME, 'MEMORY.md'), ROOT_MAX, 'memory')];
+  let projectMemoryBody = '';
   const name = path.basename(directory || '');
   if (name && name !== '.' && name !== '..' && !name.startsWith('.')) {
-    const body = read(path.join(HOME, 'projects', name, 'MEMORY.md'), PROJECT_MAX, `${name} memory`);
-    if (body) parts.push(`Project memory (${name}):\n${body}`);
+    projectMemoryBody = read(path.join(HOME, 'projects', name, 'MEMORY.md'), PROJECT_MAX, `${name} memory`);
+    if (projectMemoryBody) parts.push(`Project memory (${name}):\n${projectMemoryBody}`);
   }
   const body = parts.filter(Boolean).join('\n\n');
-  return body ? `${HEADER}\n\n${body}` : '';
+  return { block: body ? `${HEADER}\n\n${body}` : '', projectMemoryBody };
 }
 
 export default {
   id: 'vasilvestre.opencode-dream-memory',
   async setup(ctx) {
+    const log = makeLogger('opencode-dream-memory', ctx.options ?? ctx?.options);
     // OpenCode creates one plugin instance per project location, so the project
     // is known before a session exists. Worktrees share their canonical path.
     const location = ctx.location ?? {};
@@ -78,11 +81,14 @@ export default {
     const register = async (name) => {
       await ctx.session.hook(name, (event) => {
         try {
-          const block = memoryBlock(directory);
+          const { block, projectMemoryBody } = memoryBlock(directory);
           // Both events carry a system array of text parts. Compaction reads the
           // same memory the agent loop does, so the summary keeps it. We append
           // and never set event.result: the model still writes the summary.
-          if (block) event.system.push({ type: 'text', text: block });
+          if (block) {
+            log('inject', { chars: block.length, project: Boolean(projectMemoryBody) });
+            event.system.push({ type: 'text', text: block });
+          }
         } catch {
           // A throwing hook breaks the request it runs on. Inject nothing.
         }
