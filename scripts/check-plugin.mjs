@@ -1,32 +1,42 @@
 // Smoke test: shared and per-project memory are injected separately, a missing
-// file contributes nothing, and each part is clipped on its own.
+// file contributes nothing, each part is clipped on its own, and the
+// experimental.home_memory guard, subagent skip and skipAgents options hold.
 import assert from 'node:assert';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dream-memory-'));
+const configHome = path.join(home, 'config');
+fs.mkdirSync(configHome, { recursive: true });
 process.env.DREAM_HOME = home;
+// Isolate from the host OpenCode config: the host may enable
+// experimental.home_memory, which would turn the plugin off in every test.
+process.env.XDG_CONFIG_HOME = configHome;
+process.env.OPENCODE_FLAGS = '';
 
-const { default: plugin } = await import('../.opencode/plugins/dream-memory.js');
+const { default: plugin, homeMemoryEnabled } = await import('../.opencode/plugins/dream-memory.js');
 
 assert.equal(plugin.id, 'vasilvestre.opencode-dream-memory');
 
 // The plugin only reads the base name of the project directory. It registers
 // one handler per hook, so the harness keeps them by name.
-async function inject(directory, hook = 'context') {
+async function inject(directory, hook = 'context', { options, get, event: fields } = {}) {
   const handlers = {};
+  const session = {
+    hook: async (name, fn) => {
+      handlers[name] = fn;
+    },
+  };
+  if (get) session.get = get;
   await plugin.setup({
     location: { directory, project: { canonical: directory } },
-    session: {
-      hook: async (name, fn) => {
-        handlers[name] = fn;
-      },
-    },
+    options,
+    session,
   });
   assert.deepEqual(Object.keys(handlers).sort(), ['compaction', 'context'], 'setup registers one context hook and one compaction hook');
-  const event = { system: [] };
-  handlers[hook](event);
+  const event = { system: [], ...fields };
+  await handlers[hook](event);
   return event.system;
 }
 
@@ -79,8 +89,185 @@ await plugin.setup({
   location: { directory: '/work/a', project: { canonical: '/work/a' } },
   session: { hook: async (name, fn) => (handlers[name] = fn) },
 });
-handlers.compaction(event);
+await handlers.compaction(event);
 assert.equal(event.result, undefined, 'the compaction hook never replaces the summary');
+
+// experimental.home_memory disables injection. OPENCODE_FLAGS wins over the
+// config documents.
+process.env.OPENCODE_FLAGS = 'home_memory';
+assert.equal(homeMemoryEnabled('/work/a'), true, 'OPENCODE_FLAGS=home_memory enables the flag');
+assert.deepEqual(await inject('/work/a', 'context'), [], 'the context hook injects nothing under home_memory');
+assert.deepEqual(await inject('/work/a', 'compaction'), [], 'the compaction hook injects nothing under home_memory');
+process.env.OPENCODE_FLAGS = '-home_memory';
+assert.equal(homeMemoryEnabled('/work/a'), false, 'OPENCODE_FLAGS=-home_memory disables the flag');
+assert.equal((await inject('/work/a')).length, 1, 'toggling the flag back re-enables injection');
+process.env.OPENCODE_FLAGS = 'all';
+assert.equal(homeMemoryEnabled('/work/a'), true, 'OPENCODE_FLAGS=all enables home_memory');
+process.env.OPENCODE_FLAGS = '-home_memory,all';
+assert.equal(homeMemoryEnabled('/work/a'), false, 'an explicit -home_memory beats all');
+process.env.OPENCODE_FLAGS = '';
+
+// Config documents: explicit home_memory, all_flags, JSONC syntax, and project
+// config overriding global.
+const writeConfig = (file, text) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, text);
+};
+const globalConfig = path.join(configHome, 'opencode', 'opencode.jsonc');
+
+writeConfig(globalConfig, '{ // comment\n  "experimental": { "home_memory": true, },\n}\n');
+assert.equal(homeMemoryEnabled('/work/a'), true, 'a global JSONC config enables home_memory');
+writeConfig(globalConfig, '{\n  "experimental": { "home_memory": false }\n}\n');
+assert.equal(homeMemoryEnabled('/work/a'), false, 'a global config can disable home_memory');
+assert.equal((await inject('/work/a')).length, 1, 'a config toggle back re-enables injection');
+writeConfig(globalConfig, '{\n  "experimental": { "all_flags": true }\n}\n');
+assert.equal(homeMemoryEnabled('/work/a'), true, 'experimental.all_flags enables home_memory');
+
+writeConfig(globalConfig, '{\n  "experimental": { "home_memory": false }\n}\n');
+const override = path.join(home, 'work', 'override');
+writeConfig(path.join(override, 'opencode.json'), '{"experimental":{"home_memory":true}}');
+assert.equal(homeMemoryEnabled(override), true, 'a project config overrides the global config');
+assert.equal(homeMemoryEnabled('/work/a'), false, 'the global config still applies elsewhere');
+
+const deep = path.join(home, 'work', 'deep');
+writeConfig(
+  path.join(deep, '.opencode', 'opencode.jsonc'),
+  '{ /* block */\n  "experimental": {\n    "home_memory": true, // on\n  },\n}\n',
+);
+assert.equal(homeMemoryEnabled(deep), true, '.opencode/opencode.jsonc parses comments and trailing commas');
+
+fs.rmSync(path.join(configHome, 'opencode'), { recursive: true, force: true });
+assert.equal(homeMemoryEnabled('/work/a'), false, 'with no config the flag defaults off');
+
+// Child and subagent sessions skip by default.
+const child = await inject('/work/a', 'context', {
+  get: async () => ({ parentID: 'parent' }),
+  event: { sessionID: 'child-1' },
+});
+assert.deepEqual(child, [], 'a child session (parentID without fork) is skipped');
+
+const metadataChild = await inject('/work/a', 'context', {
+  get: async () => ({ metadata: { parentSessionID: 'parent' } }),
+  event: { sessionID: 'child-2' },
+});
+assert.deepEqual(metadataChild, [], 'a session whose metadata names a parent session is skipped');
+
+const forked = await inject('/work/a', 'context', {
+  get: async () => ({ parentID: 'parent', fork: true }),
+  event: { sessionID: 'fork-1' },
+});
+assert.equal(forked.length, 1, 'a forked session is not treated as a child');
+
+const topLevel = await inject('/work/a', 'context', {
+  get: async () => ({ parentID: undefined }),
+  event: { sessionID: 'top-1' },
+});
+assert.equal(topLevel.length, 1, 'a top-level session receives memory');
+
+const wrapped = await inject('/work/a', 'context', {
+  get: async () => ({ data: { parentID: 'parent' } }),
+  event: { sessionID: 'child-3' },
+});
+assert.deepEqual(wrapped, [], 'a session lookup wrapped in data is inspected');
+
+const noLookup = await inject('/work/a', 'context', { event: { sessionID: 'no-get' } });
+assert.equal(noLookup.length, 1, 'a missing session.get fails open and injects');
+
+const throwing = await inject('/work/a', 'context', {
+  get: async () => {
+    throw new Error('lookup failed');
+  },
+  event: { sessionID: 'throws' },
+});
+assert.equal(throwing.length, 1, 'a failing session.get fails open and injects');
+
+const childrenAllowed = await inject('/work/a', 'context', {
+  options: { skipSubagents: false },
+  get: async () => ({ parentID: 'parent' }),
+  event: { sessionID: 'child-4' },
+});
+assert.equal(childrenAllowed.length, 1, 'skipSubagents: false injects into a child session');
+
+// The session lookup is cached per session: one request pays one call.
+let lookups = 0;
+const cachedHandlers = {};
+await plugin.setup({
+  location: { directory: '/work/a', project: { canonical: '/work/a' } },
+  session: {
+    hook: async (name, fn) => (cachedHandlers[name] = fn),
+    get: async () => {
+      lookups += 1;
+      return { parentID: 'parent' };
+    },
+  },
+});
+const first = { system: [], sessionID: 'cached-child' };
+const second = { system: [], sessionID: 'cached-child' };
+await cachedHandlers.context(first);
+await cachedHandlers.context(second);
+assert.equal(lookups, 1, 'the subagent lookup is cached per session');
+assert.deepEqual(first.system, [], 'the cached child session stays skipped');
+
+// The dream job's own agents skip by default and the list can be overridden.
+assert.deepEqual(
+  await inject('/work/a', 'context', { event: { agent: 'dream-light' } }),
+  [],
+  'the dream-light agent is skipped by default',
+);
+assert.deepEqual(
+  await inject('/work/a', 'context', { event: { agent: 'dream-deep' } }),
+  [],
+  'the dream-deep agent is skipped by default',
+);
+assert.equal((await inject('/work/a', 'context', { event: { agent: 'build' } })).length, 1, 'other agents still receive memory');
+assert.equal(
+  (
+    await inject('/work/a', 'context', {
+      options: { skipAgents: [] },
+      event: { agent: 'dream-light' },
+    })
+  ).length,
+  1,
+  'skipAgents: [] clears the default skip list',
+);
+assert.deepEqual(
+  await inject('/work/a', 'context', {
+    options: { skipAgents: 'custom-agent' },
+    event: { agent: 'custom-agent' },
+  }),
+  [],
+  'skipAgents accepts a single agent name',
+);
+
+// The metrics log shows each mode transition once.
+const logFile = path.join(home, 'metrics.jsonl');
+process.env.OPENCODE_FLAGS = 'home_memory';
+const logHandlers = {};
+await plugin.setup({
+  location: { directory: '/work/a', project: { canonical: '/work/a' } },
+  options: { log: logFile },
+  session: { hook: async (name, fn) => (logHandlers[name] = fn) },
+});
+await logHandlers.context({ system: [] });
+await logHandlers.context({ system: [] });
+process.env.OPENCODE_FLAGS = '';
+const reenabled = { system: [] };
+await logHandlers.context(reenabled);
+assert.equal(reenabled.system.length, 1, 'a flag toggle back re-enables injection on the next request');
+process.env.OPENCODE_FLAGS = 'home_memory';
+await logHandlers.context({ system: [] });
+process.env.OPENCODE_FLAGS = '';
+const lines = fs
+  .readFileSync(logFile, 'utf8')
+  .trim()
+  .split('\n')
+  .map((line) => JSON.parse(line));
+assert.deepEqual(
+  lines.map((line) => line.event),
+  ['disabled', 'enabled', 'inject', 'disabled'],
+  'the log records each transition once',
+);
+assert.equal(lines[0].reason, 'experimental.home_memory');
 
 // A missing memory file still adds nothing, and a broken one does not throw.
 fs.rmSync(root);

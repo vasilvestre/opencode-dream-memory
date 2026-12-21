@@ -7,6 +7,10 @@
 #        dream discover git repos seen by opencode, missing from the list
 #        dream reset    delete memory, diary, staging and corpus (asks first)
 #
+# When OpenCode enables experimental.home_memory, dream disables itself and
+# exits: the built-in workspace replaces it. dream status, reset and discover
+# still work. Turn home_memory off to re-enable dream.
+#
 # Everything is written under $DREAM_HOME (default ~/dreams), never in the
 # projects themselves: this is the agent's memory of the user, not project docs.
 # Shared facts land in MEMORY.md, project facts in projects/<name>/MEMORY.md.
@@ -16,10 +20,163 @@ set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root="${DREAM_HOME:-$HOME/dreams}"
 
+# experimental.home_memory (OpenCode) already keeps a workspace of session
+# memory at ~/.local/share/opencode/files. When the server enables it, dream
+# disables itself: two nightly passes would write two memories and pay twice.
+# The flag is resolved like OpenCode does: OPENCODE_FLAGS first, then the
+# config documents by precedence. Exit 0 when home_memory is enabled.
+home_memory_on() {
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 - "${1:-$PWD}" <<'PY'
+import json, os, sys
+
+def strip_jsonc(text):
+    out = []
+    in_str = line = block = False
+    i = 0
+    while i < len(text):
+        c = text[i]
+        nxt = text[i + 1] if i + 1 < len(text) else ''
+        if line:
+            if c == '\n':
+                line = False
+                out.append(c)
+            i += 1
+            continue
+        if block:
+            if c == '*' and nxt == '/':
+                block = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_str:
+            out.append(c)
+            if c == '\\' and i + 1 < len(text):
+                out.append(nxt)
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+            i += 1
+            continue
+        if c == '"':
+            in_str = True
+            out.append(c)
+            i += 1
+            continue
+        if c == '/' and nxt == '/':
+            line = True
+            i += 2
+            continue
+        if c == '/' and nxt == '*':
+            block = True
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    s = ''.join(out)
+    res = []
+    in_str = False
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if in_str:
+            res.append(c)
+            if c == '\\' and i + 1 < len(s):
+                res.append(s[i + 1])
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+            i += 1
+            continue
+        if c == '"':
+            in_str = True
+            res.append(c)
+            i += 1
+            continue
+        if c == ',':
+            j = i + 1
+            while j < len(s) and s[j] in ' \t\r\n':
+                j += 1
+            if j < len(s) and s[j] in '}]':
+                i += 1
+                continue
+        res.append(c)
+        i += 1
+    return ''.join(res)
+
+def read_config(path, docs):
+    try:
+        with open(path, encoding='utf-8-sig') as f:
+            data = json.loads(strip_jsonc(f.read()))
+        if isinstance(data, dict):
+            docs.append(data)
+    except (OSError, ValueError):
+        pass
+
+directory = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.getcwd())
+xdg = os.environ.get('XDG_CONFIG_HOME') or os.path.join(os.path.expanduser('~'), '.config')
+docs = []
+for name in ('opencode.jsonc', 'opencode.json'):
+    read_config(os.path.join(xdg, 'opencode', name), docs)
+chain = []
+cur = directory
+while True:
+    chain.append(cur)
+    parent = os.path.dirname(cur)
+    if parent == cur:
+        break
+    cur = parent
+chain.reverse()
+for d in chain:
+    for name in ('opencode.jsonc', 'opencode.json'):
+        read_config(os.path.join(d, name), docs)
+for d in chain:
+    for name in ('opencode.jsonc', 'opencode.json'):
+        read_config(os.path.join(d, '.opencode', name), docs)
+for name in ('opencode.jsonc', 'opencode.json'):
+    read_config(os.path.join('/etc/opencode', name), docs)
+
+raw = os.environ.get('OPENCODE_FLAGS', '')
+if raw:
+    flags = {}
+    for token in (t.strip() for t in raw.split(',') if t.strip()):
+        if token.startswith('-'):
+            flags[token[1:]] = False
+        else:
+            flags[token] = True
+    if 'home_memory' in flags:
+        sys.exit(0 if flags['home_memory'] else 1)
+    if flags.get('all') is True:
+        sys.exit(0)
+
+explicit = all_flags = None
+for doc in docs:
+    exp = doc.get('experimental')
+    if not isinstance(exp, dict):
+        continue
+    if 'home_memory' in exp:
+        explicit = exp['home_memory'] is True
+    if 'all_flags' in exp:
+        all_flags = exp['all_flags'] is True
+if explicit is not None:
+    sys.exit(0 if explicit else 1)
+sys.exit(0 if all_flags is True else 1)
+PY
+}
+
 # One entry point. The standalone scripts stay installed and delegated to.
 case "${1:-}" in
   status) exec "$here/dream-status" ;;
-  corpus) exec "$here/dream-corpus" ;;
+  corpus)
+    if home_memory_on; then
+      echo "dream: disabled while experimental.home_memory is enabled in OpenCode" >&2
+      exit 0
+    fi
+    exec "$here/dream-corpus"
+    ;;
   reset)
     # Only $DREAM_HOME, and only when it looks like a dream home: a mistyped
     # DREAM_HOME must not delete something else.
@@ -86,6 +243,15 @@ EOF
   '') ;;
   *) echo "dream: unknown command '$1' (try: dream, dream status, dream corpus, dream discover, dream reset)" >&2; exit 2 ;;
 esac
+
+# home_memory is the built-in replacement for this job. Stay off while it is on
+# so the two passes do not write and pay twice. status, reset and discover
+# already ran above and still work.
+if home_memory_on; then
+  echo "dream: disabled while experimental.home_memory is enabled in OpenCode" >&2
+  echo "dream: the home_memory workspace replaces this job; turn experimental.home_memory off to re-enable dream" >&2
+  exit 0
+fi
 
 list="${DREAM_PROJECTS:-$HOME/.config/opencode/dream-projects}"
 day=$(date +%F)

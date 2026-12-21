@@ -9,6 +9,9 @@ command -v sqlite3 >/dev/null 2>&1 ||
   { echo "check-discover: sqlite3 is not on PATH" >&2; exit 1; }
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
+# The host may enable experimental.home_memory, which turns dream off. Pin the
+# flag off so discover is never blocked by the host config.
+export OPENCODE_FLAGS=-home_memory
 
 mkdir -p "$root/home" "$root/missing/.git" "$root/listed/.git"
 db="$root/opencode.db"

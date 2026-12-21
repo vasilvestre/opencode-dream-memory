@@ -8,6 +8,11 @@ set -eu
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
+# The host may enable experimental.home_memory, which turns dream off. Pin the
+# flag off and point XDG_CONFIG_HOME at an empty directory.
+export OPENCODE_FLAGS=-home_memory
+export XDG_CONFIG_HOME="$root/xdg"
+mkdir -p "$XDG_CONFIG_HOME"
 fake="$root/bin"
 mkdir -p "$fake" "$root/home" "$root/repo/.git"
 

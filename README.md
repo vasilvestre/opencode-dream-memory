@@ -133,6 +133,66 @@ silent instead of breaking the session. Move the whole tree with `DREAM_HOME`.
 
 Nothing is injected when both parts are empty.
 
+## When OpenCode has `home_memory` enabled
+
+OpenCode's `experimental.home_memory` flag builds its own memory workspace.
+Running both would duplicate the work and pay twice. While the flag is on, the
+plugin injects nothing and `dream` exits 0 with a message on stderr.
+
+The plugin resolves the flag on every request, so toggling it needs no
+restart. The order is:
+
+1. `OPENCODE_FLAGS` (`home_memory`, `-home_memory`, or `all`).
+2. The merged config documents: global `opencode.jsonc` or `opencode.json`
+   under `$XDG_CONFIG_HOME/opencode`, then project configs from the filesystem
+   root down to the project directory, then `.opencode/opencode.jsonc` or
+   `.opencode/opencode.json` in the same order, then `/etc/opencode`.
+3. Off by default.
+
+The last `experimental.home_memory` wins. `experimental.all_flags: true`
+enables the flag when no document sets `home_memory` itself. JSONC comments and
+trailing commas parse. The plugin caches the answer per directory and checks
+file stamps and `OPENCODE_FLAGS` on each request, so it does not re-parse every
+config file on every turn.
+
+`dream status`, `dream reset` and `dream discover` still work while the flag is
+on. The `dream` run and `dream corpus` exit 0 before doing any work or spending
+model calls.
+
+## Who gets the memory
+
+Child and subagent sessions are skipped by default. They return tool notes,
+review findings or search results, not user-facing prose, so the memory copy is
+wasted tokens. The dream job's own agents (`dream-light` and `dream-deep`) are
+skipped too: they write the memory, and reading it back would feed the pass its
+own output.
+
+Two plugin options change this. Set them in the object form in
+`opencode.jsonc`:
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "@vasilvestre/opencode-dream-memory",
+      "options": {
+        "skipSubagents": false,
+        "skipAgents": ["dream-light", "dream-deep", "my-agent"]
+      }
+    }
+  ]
+}
+```
+
+- `skipSubagents` defaults to `true`. Set it to `false` to inject into child
+  sessions.
+- `skipAgents` accepts a name or an array of names. It defaults to
+  `["dream-light", "dream-deep"]`. Set `skipAgents: []` to clear it.
+
+A child session has a `parentID` without `fork`, or a metadata field named
+`parentSessionID`. A missing or failing session lookup fails open: the plugin
+injects rather than drop memory. The lookup is cached once per session.
+
 ## Privacy
 
 The corpus is built from your real sessions. Each message contributes up to 400
@@ -222,10 +282,20 @@ The plugin checks: both hooks register, missing files inject nothing, shared
 memory alone injects one block, the current project's file is appended after it
 while another project's stays out, an oversized file is truncated without the
 whole block growing, titles are dropped, the `compaction` hook injects the same
-block as the `context` hook, and it never sets `result`. Then the corpus checks: the dream's
-own sessions stay out, a labelled secret is redacted, a torn session export is
-skipped instead of fatal, and a git data directory gets a preimage commit before
-the deep pass.
+block as the `context` hook, and it never sets `result`. It also checks the
+`experimental.home_memory` guard from `OPENCODE_FLAGS` and config documents,
+JSONC parsing, project config precedence, toggling back on the next request,
+the one-time transition log, the child session and dream agent skips, and the
+options that override them. Then the corpus checks: the dream's own sessions
+stay out, a labelled secret is redacted, a torn session export is skipped
+instead of fatal, and a git data directory gets a preimage commit before the
+deep pass. The last check proves `dream` and `dream corpus` exit 0 and write
+nothing while `home_memory` is enabled, and that `status`, `reset` and
+`discover` still work.
+
+The script checks pin `OPENCODE_FLAGS=-home_memory` and use a temporary
+`XDG_CONFIG_HOME`, so a host config with `home_memory: true` does not disable
+them.
 
 ## Licence
 

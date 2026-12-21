@@ -25,8 +25,10 @@ writes what the plugin reads.
 | `dream/dream-status` | one screen of state, read-only |
 | `dream/agents/dream-*.md` | the two agent prompts, permissions and model pin |
 | `dream/systemd/` | the 04:30 timer |
-| `scripts/check-plugin.mjs` | assertions on the hook: scope, isolation, budget |
+| `scripts/check-plugin.mjs` | assertions on the hook: scope, isolation, budget, guard, skips |
 | `scripts/check-corpus.sh` | corpus filter, redaction, torn export, preimage |
+| `scripts/check-discover.sh` | `dream discover` output and error paths |
+| `scripts/check-home-memory.sh` | `dream` and `dream corpus` stay off under the guard |
 | `install.sh` | installs the plugin and the job; downloads the archive when piped |
 | `package.json` | npm metadata; `main` and `exports` point at the plugin file |
 
@@ -34,6 +36,19 @@ writes what the plugin reads.
 
 - **The hook must fail silent.** It runs on every request; an exception there
   breaks every request. Missing, empty or unreadable file means inject nothing.
+- **The plugin and the job stay off under `experimental.home_memory`.** The
+  built-in workspace replaces both, and running both duplicates the work and
+  pays twice. The plugin injects nothing while the flag is on and logs one
+  transition. `dream` and `dream corpus` exit 0 with a message on stderr;
+  `status`, `reset` and `discover` stay usable. Resolve the flag like OpenCode:
+  `OPENCODE_FLAGS` first, then the merged config documents, default off. Toggling
+  must work on the next request with no restart, so cache only by file stamps
+  and `OPENCODE_FLAGS`.
+- **Child sessions and the dream agents skip by default.** The child detection
+  matches `opencode-plain-style`: `parentID` without `fork`, or
+  `metadata.parentSessionID`, cached once per session. A missing or failing
+  lookup fails open. `skipSubagents: false` and `skipAgents` override the skip;
+  `skipAgents: []` clears the default `dream-light` and `dream-deep` list.
 - **The `compaction` hook adds context, never a summary.** It pushes into
   `event.system` and must never set `event.result`: the model writes the
   summary, and a bad one costs more than the call it saves.
@@ -75,7 +90,7 @@ writes what the plugin reads.
 
 ```bash
 git add -f .opencode/plugins/dream-memory.js   # a global .gitignore hides .opencode
-npm test              # hook assertions, then the corpus checks
+npm test              # hook assertions, corpus, discover and home-memory checks
 sh -n install.sh      # installer syntax
 node --check .opencode/plugins/dream-memory.js
 ```
@@ -92,6 +107,10 @@ dream status   # free: read-only state
 dream          # costs two agent runs
 dream reset    # wipe memory and history, keep the config files
 ```
+
+With `experimental.home_memory` on, `dream` and `dream corpus` print that they
+are disabled and exit 0. Run them with `OPENCODE_FLAGS=-home_memory` to test
+the job anyway, or turn the flag off in the config.
 
 A full run writes `dreaming/light/<day>.md`, `dreaming/deep/<day>.md`, the
 memory files it promoted into (`MEMORY.md` or `projects/<name>/MEMORY.md`) and
