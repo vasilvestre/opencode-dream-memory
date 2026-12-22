@@ -30,7 +30,7 @@ echo "corpus: $n_corpus jour(s), dernier ${last_corpus:-aucun} ($last_lines lign
 echo "light:  $n_light fichier(s), aujourd'hui: $today"
 echo "deep:   $n_deep fichier(s)"
 echo "MEMORY: $n_mem ligne(s) partagées, $n_proj projet(s)"
-mem_report() { [ -f "$1" ] && printf '  %6s  %s\n' "$(wc -m < "$1" | tr -d ' ')" "${1#"$root"/}"; }
+mem_report() { [ -f "$1" ] || return 0; printf '  %6s  %s\n' "$(wc -m < "$1" | tr -d ' ')" "${1#"$root"/}"; }
 mem_report "$root/MEMORY.md"
 while IFS= read -r f; do mem_report "$f"; done <<EOF
 $mem_files

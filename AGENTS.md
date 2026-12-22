@@ -19,7 +19,7 @@ writes what the plugin reads.
 
 | Path | Role |
 |---|---|
-| `.opencode/plugins/dream-memory.js` | the hook, loaded by OpenCode |
+| `.opencode/plugins/dream-memory.js` | the hook and the `/dream` command, loaded by OpenCode |
 | `dream/dream` | runs corpus, then the light and deep passes |
 | `dream/dream-corpus` | builds the corpus, no model, no cost |
 | `dream/dream-status` | one screen of state, read-only |
@@ -34,6 +34,10 @@ writes what the plugin reads.
 
 ## Hard rules
 
+- **`/dream` stays read-only.** It runs `dream-status` and sends one prompt; it
+  never runs `dream`, `dream corpus` or `dream reset`, and it never switches the
+  session agent or model. The command registers only when `ctx.command.transform`
+  exists, and a failure there must not cost the memory hooks.
 - **The hook must fail silent.** It runs on every request; an exception there
   breaks every request. Missing, empty or unreadable file means inject nothing.
 - **The plugin and the job stay off under `experimental.home_memory`.** The

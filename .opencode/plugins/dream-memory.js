@@ -25,12 +25,22 @@
 // <name> is the base name of the project directory, the same tag dream-corpus
 // writes into the corpus and dream-deep uses as a file name.
 
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { makeLogger } from '@vasilvestre/opencode-plugin-kit';
 
 const HOME = process.env.DREAM_HOME || path.join(os.homedir(), 'dreams');
+
+// The status script ships in this package under dream/. install.sh also copies
+// it to PATH, which is the only copy left when the plugin file itself was
+// copied into ~/.config/opencode/plugins instead of loaded from the package.
+const STATUS_SCRIPT = fileURLToPath(new URL('../../dream/dream-status', import.meta.url));
+const DREAM_PROMPT =
+  'Here is the current state of the dream job. Summarize it in three lines, and\n' +
+  'name the one thing that looks wrong or missing. Do not run anything.';
 
 // Cut points, not writer budgets: dream-deep is told to stay below them (see
 // dream/agents/dream-deep.md). Shared memory is injected into every session,
@@ -293,6 +303,41 @@ function memoryBlock(directory) {
   return { block: body ? `${HEADER}\n\n${body}` : '', projectMemoryBody };
 }
 
+function statusOutput() {
+  const inPackage = fs.existsSync(STATUS_SCRIPT);
+  const file = inPackage ? 'sh' : 'dream-status';
+  const args = inPackage ? [STATUS_SCRIPT] : [];
+  return new Promise((resolve, reject) => {
+    execFile(file, args, { timeout: 15000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
+      if (error) {
+        reject(new Error(`dream-status failed: ${String(stderr || error.message).trim()}`));
+        return;
+      }
+      resolve(stdout.trim());
+    });
+  });
+}
+
+// /dream lives here, not in @vasilvestre/opencode-agents: the state it shows
+// comes from this package, and that plugin ships no dependency on it.
+async function registerDreamCommand(ctx) {
+  if (typeof ctx?.command?.transform !== 'function') return;
+  await ctx.command.transform((editor) => {
+    editor.add({
+      name: 'dream',
+      description: 'Show the dream job state (memory, corpus, last runs)',
+      async execute(input) {
+        const state = await statusOutput();
+        await ctx.session.prompt({
+          sessionID: input?.sessionID,
+          text: `${DREAM_PROMPT}\n\n${state}`,
+          delivery: input?.delivery,
+        });
+      },
+    });
+  });
+}
+
 export default {
   id: 'vasilvestre.opencode-dream-memory',
   async setup(ctx) {
@@ -344,5 +389,11 @@ export default {
     };
     await register('context');
     await register('compaction');
+    // A missing or broken command API must not cost the memory hooks.
+    try {
+      await registerDreamCommand(ctx);
+    } catch (error) {
+      log('commandFailed', { message: error?.message ?? String(error) });
+    }
   },
 };

@@ -272,6 +272,12 @@ content one `git checkout` away.
 `dream-corpus` and `dream-status` stay installed as standalone commands; they do
 the same thing as the two subcommands.
 
+The plugin also registers the `/dream` slash command. It asks the model to
+summarize the state printed by `dream-status` in three lines and name the one
+thing that looks wrong or missing. It runs the script from the package, or
+`dream-status` from `PATH` when `install.sh` copied the plugin file away from it.
+The command is read-only and never starts the job.
+
 ## Test
 
 ```bash
@@ -286,7 +292,9 @@ block as the `context` hook, and it never sets `result`. It also checks the
 `experimental.home_memory` guard from `OPENCODE_FLAGS` and config documents,
 JSONC parsing, project config precedence, toggling back on the next request,
 the one-time transition log, the child session and dream agent skips, and the
-options that override them. Then the corpus checks: the dream's own sessions
+options that override them. It also checks that the `/dream` command registers,
+embeds the status output in one prompt, and that a broken command API does not
+cost the memory hooks. Then the corpus checks: the dream's own sessions
 stay out, a labelled secret is redacted, a torn session export is skipped
 instead of fatal, and a git data directory gets a preimage commit before the
 deep pass. The last check proves `dream` and `dream corpus` exit 0 and write

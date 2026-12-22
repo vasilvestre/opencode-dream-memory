@@ -278,5 +278,36 @@ fs.rmSync(broken, { force: true });
 fs.mkdirSync(broken);
 assert.deepEqual(await inject('/work/a', 'compaction'), [], 'an unreadable file injects nothing and does not throw');
 
+// /dream: the state it shows comes from this package, so the command ships here.
+const commands = {};
+const prompts = [];
+await plugin.setup({
+  location: { directory: '/work/a', project: { canonical: '/work/a' } },
+  options: {},
+  session: {
+    hook: async () => {},
+    prompt: async (input) => prompts.push(input),
+  },
+  command: {
+    transform: async (callback) => callback({ add: (definition) => (commands[definition.name] = definition) }),
+  },
+});
+assert.deepEqual(Object.keys(commands), ['dream'], 'setup registers the /dream command');
+assert.match(commands.dream.description, /dream job state/);
+await commands.dream.execute({ sessionID: 'ses_1', prompt: { text: '' }, delivery: 'steer' });
+assert.equal(prompts.length, 1, 'the command sends one prompt');
+assert.equal(prompts[0].sessionID, 'ses_1');
+assert.equal(prompts[0].delivery, 'steer');
+assert.ok(prompts[0].text.startsWith('Here is the current state of the dream job'), 'the prompt starts with the summary request');
+assert.ok(prompts[0].text.includes(`root:  ${home}`), 'the prompt embeds the status output');
+
+// A command API that throws costs only /dream, never the memory hooks.
+await plugin.setup({
+  location: { directory: '/work/a', project: { canonical: '/work/a' } },
+  options: {},
+  session: { hook: async () => {} },
+  command: { transform: async () => { throw new Error('no command API'); } },
+});
+
 fs.rmSync(home, { recursive: true, force: true });
 console.log('ok: plugin checks');
