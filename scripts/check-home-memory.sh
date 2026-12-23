@@ -93,6 +93,8 @@ run_dream -home_memory > "$root/out4" 2> "$root/err4" || status=$?
   fail "a -home_memory flag did not override the config"
 [ -f "$root/corpus-ran" ] || fail "dream did not run when -home_memory overrides the config"
 [ -s "$root/opencode-ran" ] || fail "dream did not run its agents when -home_memory overrides the config"
+! grep -Fv -- '--archived' "$root/opencode-ran" | grep -Fq . ||
+  fail "dream called opencode without --archived"
 
 # status stays usable while home_memory is enabled.
 printf '# Shared\n' > "$root/dream/MEMORY.md"

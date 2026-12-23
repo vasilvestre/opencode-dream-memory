@@ -73,8 +73,10 @@ writes what the plugin reads.
 - **The plugin file must stay tracked.** A global `~/.gitignore` entry for
   `.opencode` hides it, so a plain `git add -A` never stages it. After a fresh
   clone, `git ls-files .opencode` must list the plugin.
-- **`opencode run --agent` does not apply the agent's `model`.** Only an
-  explicit `-m` does. Never remove the `-m` from `dream`.
+- **`opencode run --agent` does not apply the agent's `model`, and the run must
+  stay archived.** Only an explicit `-m` applies the model, and only `--archived`
+  keeps the scripted pass out of the session lists. Never remove either flag
+  from `dream`.
 - **The corpus never ingests the dream's own sessions.** They are output, not
   source; `dream-corpus` skips any session whose agent starts with `dream-`,
   and redacts labelled secrets on the way in.

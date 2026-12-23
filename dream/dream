@@ -391,12 +391,13 @@ models_for() {
 }
 
 # --agent does not carry the model: a session keeps its own selected model, so
-# pass -m explicitly, and fall back down the stage's list.
+# pass -m explicitly, and fall back down the stage's list. --archived keeps the
+# scripted pass out of the session lists.
 run_agent() {
   agent=$1; prompt=$2; title=$3
   for model in $(models_for "${agent#dream-}"); do
     echo "dream: $agent on $model" >&2
-    if opencode run --agent "$agent" -m "$model" --title "$title" "$prompt"; then
+    if opencode run --agent "$agent" -m "$model" --title "$title" --archived "$prompt"; then
       return 0
     fi
     echo "dream: $model unavailable, trying the next one" >&2

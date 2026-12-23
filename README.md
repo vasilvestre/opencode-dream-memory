@@ -245,6 +245,8 @@ and that flag beats the agent's pinned model. Override the file path with
   the cuts. It deletes older entries to stay there, because a memory file that
   only grows eventually loses its own tail.
 - One project's memory cannot squeeze out another's: the files share no budget.
+- Both agent runs pass `--archived`, so the dream sessions stay out of your
+  session lists.
 - A run takes a lock on `$DREAM_HOME/.dreams/run.lock`. A second run exits at
   once instead of interleaving writes, so the 04:30 timer cannot collide with a
   manual run.
