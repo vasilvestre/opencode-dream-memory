@@ -1,5 +1,7 @@
 # opencode-dream-memory
 
+This project is not built by the OpenCode team and is not affiliated with it in any way.
+
 Two pieces that give an OpenCode agent memory across sessions:
 
 1. **A plugin** that injects memory files into the system prompt of every
