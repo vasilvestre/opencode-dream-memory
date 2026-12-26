@@ -76,13 +76,16 @@ fn size(lines: Vec<str>) -> u64 {
 }
 
 /// Applies an answer. A line that leaves the summary goes to `archive`, a page only grows.
-fn Notes.merge(old: Notes, a: Answer, today: str) -> Notes fails { Oops } {
+/// `stored` is the summary on disk before this run: lines drafted since may be reworded freely.
+fn Notes.merge(old: Notes, a: Answer, today: str, stored: Vec<str>) -> Notes fails { Oops } {
     let summary = a.summary.clone()
     let gone: Vec<str> = []
     for l in old.summary { if !summary.contains(l) { gone.push(l.clone()) } }
     // A night can retire a few lines. Losing a third at once is a torn answer.
-    if gone.len() > std.num.max(3u64, old.summary.len() / 3) {
-        fail Oops { why: "${gone.len()} of ${old.summary.len()} notes would leave the summary" }
+    let lost: u64 = 0
+    for l in gone { if stored.contains(l) { lost = lost + 1 } }
+    if lost > std.num.max(3u64, stored.len() / 3) {
+        fail Oops { why: "$lost of ${stored.len()} current lines are missing or reworded, copy the ones you keep word for word" }
     }
     while size(summary) > SUMMARY_MAX && summary.len() > 1 { gone.push(summary.pop() ?? "") }
     let added = a.pages.clone()
@@ -91,6 +94,7 @@ fn Notes.merge(old: Notes, a: Answer, today: str) -> Notes fails { Oops } {
     for p in added {
         let i = page_at(pages, p.name)
         let known: Set<str> = Set.new()
+        let _ = known.insert("# ${p.name}")
         if i is .Some(k) { for l in pages[k].text.lines() { let _ = known.insert(l.trim()) } }
         let fresh = ""
         for l in p.text.lines() {
@@ -124,8 +128,18 @@ test "an answer is taken whole or refused" {
 
 test "no line is lost" {
     let old = Notes { summary: ["- a", "- b"], pages: [Page { name: "p", text: "# p\nold\n" }] }
-    let new = old.merge(parse("=== SUMMARY\n- b\n- c\n=== PAGE p\nold\nnew\n=== END")?, "2026-01-02")?
+    let new = old.merge(parse("=== SUMMARY\n- b\n- c\n=== PAGE p\nold\nnew\n=== END")?, "2026-01-02", old.summary)?
     assert new.summary == ["- b", "- c"]
     assert new.pages[0].text == "# p\nold\n\n## Noted 2026-01-02\nnew\n"
     assert new.pages[1].text == "# archive\n\n## Noted 2026-01-02\n- a\n"
+}
+
+test "stored lines are guarded, drafts of the same run are not" {
+    let old = Notes { summary: ["- a", "- b", "- c", "- d"], pages: [] }
+    let a = parse("=== SUMMARY\n- new\n=== PAGE p\n# p\nx\n=== END")?
+    let refused = try old.merge(a, "2026-01-02", old.summary)
+    assert refused.is_err()
+    let new = old.merge(a, "2026-01-02", [])?
+    assert new.summary == ["- new"]
+    assert new.pages[0].text == "# p\n\n## Noted 2026-01-02\nx\n"
 }

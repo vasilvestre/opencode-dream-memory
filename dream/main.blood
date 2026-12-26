@@ -88,7 +88,7 @@ fn Place.model_list(p: Place) -> Vec<str> needs { std.sys.Fs } fails { Oops } {
     ["opencode-go/deepseek-v4.1-flash", "opencode-go/deepseek-v4-pro"]
 }
 
-fn Place.ask(p: Place, name: str, notes: Notes, lot: str, c: Cleaner, mut user: Vec<str>) -> Notes needs { Os } fails { Oops } {
+fn Place.ask(p: Place, name: str, notes: Notes, stored: Vec<str>, lot: str, c: Cleaner, mut user: Vec<str>) -> Notes needs { Os } fails { Oops } {
     let pages = ""
     let shown: u64 = 0
     for page in notes.pages {
@@ -105,7 +105,7 @@ fn Place.ask(p: Place, name: str, notes: Notes, lot: str, c: Cleaner, mut user: 
             if !r.ok { say("$name: $model failed: ${tail(r.err.trim(), 200)}"); break }
             try {
                 let a = parse(c.clean(r.out))?
-                let merged = notes.merge(a, p.today)?
+                let merged = notes.merge(a, p.today, stored)?
                 for u in a.user { user.push(u.clone()) }
                 return merged
             } catch { Oops { why } => {
@@ -196,10 +196,11 @@ fn Place.write_all(p: Place) -> u8 needs { Os } fails { Oops } {
         let parts = lots(w.texts)
         try {
             let notes = p.load(w.name)?
+            let stored = notes.summary.clone()
             let user: Vec<str> = []
             for i in 0..parts.len() {
                 say("${w.name}: ${i + 1}/${parts.len()}")
-                notes = p.ask(w.name, notes, parts[i], c, mut user)?
+                notes = p.ask(w.name, notes, stored, parts[i], c, mut user)?
             }
             p.save(w.name, notes)?
             p.propose(user)?
