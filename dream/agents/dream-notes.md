@@ -47,6 +47,8 @@ these conversations. The user approves them by hand. Most of the time there are
 none: leave USER out.
 
 Always:
+- Think in English, and write new lines and pages in English, whatever the
+  language of the conversations. Keep names, quotes and commands as they are.
 - Skip chatter, tool output, and anything the repository already says.
 - Never write a secret, a token, a password or a key.
 - Never invent. Say it when something was only a guess in the conversation.
