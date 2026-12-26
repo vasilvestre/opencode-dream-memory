@@ -140,6 +140,15 @@ else { fs.appendFileSync(T + '/sent', a.join(' ') + '\\n'); console.log(fs.readF
   const { shop, 'shop-2': copy, 'shop-3': other, ...rest } = JSON.parse(get('dreams/projects.json'));
   assert.deepEqual([shop, copy, other], [`${T}/new/shop`, `${T}/copy/shop`, `${T}/other/shop`]);
   assert.ok(!('shop-4' in rest), 'an old session brought the old place back');
+  // Moved inside a folder that took its old name.
+  const nested = repo('perso/nest');
+  assert.equal(from(nested, 'r4').status, 0);
+  fs.renameSync(nested, `${T}/new/nest`);
+  fs.mkdirSync(nested);
+  fs.renameSync(`${T}/new/nest`, `${nested}/nest`);
+  assert.equal(from(`${nested}/nest`, 'r4').status, 0);
+  const nests = Object.entries(JSON.parse(get('dreams/projects.json'))).filter(([n]) => n.startsWith('nest'));
+  assert.deepEqual(nests, [['nest', `${nested}/nest`]]);
   // Moved before dream ever saw it: the old sessions join the new place at once.
   const late = repo('perso/late');
   session(late, 'before', undefined, { projectID: 'r3' });

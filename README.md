@@ -150,7 +150,7 @@ what it can read. Their content is not injected.
 `<name>` is the base name of the project directory: `~/homelab` reads
 `projects/homelab/MEMORY.md`. A second folder with the same base name gets
 `<name>-2`, recorded in `projects.json`, so two projects never share notes. A folder you move keeps its
-notes when it is the same repository under the same name and the old place is gone.
+notes when it is the same repository under the same name and the old place no longer holds it.
 OpenCode creates one plugin instance per project location, so the hook knows
 which project it serves; a worktree uses the name of its main repository.
 

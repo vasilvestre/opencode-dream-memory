@@ -120,7 +120,7 @@ fn Place.follows(p: Place, r: Rules, path: str) -> bool {
     if r.drops(path) { return false }
     if r.keep.contains(path) { return true }
     // A wildcard never reaches scratch folders, caches or the notes themselves.
-    for g in ["/", "/tmp/*", "/var/tmp/*", "${p.home}/.cache/*", "${p.home}/.local/*", p.root.clone(), "${p.root}/*"] { if glob(g, path) { return false } }
+    for g in ["/", "/tmp/*", "/var/tmp/*", "${p.home}/.cache/*", "${p.home}/.local/*", p.root.clone(), "${p.root}/*"] { if glob(g, path) || glob(g, "$path/") { return false } }
     for g in r.keep { if glob(g, path) { return true } }
     false
 }
@@ -154,7 +154,7 @@ fn name_for(path: str, mut names: Map<str, str>) -> str {
 
 fn base_of(path: str) -> str { path[(std.text.rfind(path, "/") ?? 0)..path.len()].clone() }
 
-/// A moved folder keeps its notes: same repository, same folder name, and one of the two places is gone.
+/// A moved folder keeps its notes: same repository, same folder name, and one of the two places no longer holds it.
 /// Anything less certain starts new notes, so two projects never end up sharing them.
 fn name_after_move(path: str, repo: str, mut names: Map<str, str>, repos: Map<str, str>) -> str needs { std.sys.Fs } {
     let found = ""
@@ -171,8 +171,9 @@ fn name_after_move(path: str, repo: str, mut names: Map<str, str>, repos: Map<st
     found
 }
 
-/// Unreadable counts as there: only a folder known to be gone gives up its notes.
-fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? true }
+/// The repository, not the folder: `shop` moved to `shop/site` leaves a plain folder behind.
+/// Unreadable counts as there: only a repository known to be gone gives up its notes.
+fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("$path/.git") ?? true }
 
 fn Place.names(p: Place) -> Map<str, str> needs { std.sys.Fs } fails { Oops } {
     let out: Map<str, str> = Map.new()
@@ -250,5 +251,5 @@ test "exclusions win" {
     let r = Rules { keep: ["*", "/tmp/kept"], drop: ["/h/work/*"] }
     assert p.follows(r, "/h/perso/a")
     assert p.follows(r, "/tmp/kept")
-    for no in ["/h/work/a", "/h/work", "/tmp/a", "/h/dreams", "/h/.cache/x", "/"] { assert !p.follows(r, no) }
+    for no in ["/h/work/a", "/h/work", "/tmp", "/tmp/a", "/h/dreams", "/h/.cache/x", "/"] { assert !p.follows(r, no) }
 }
