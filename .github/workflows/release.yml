@@ -31,7 +31,7 @@ jobs:
       - name: Install Blood
         run: |
           curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.22/tools/install/install.sh
-          sh install.sh
+          sh install.sh --version 0.0.22
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Read the version
