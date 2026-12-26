@@ -105,6 +105,7 @@ else { fs.appendFileSync(T + '/sent', a.join(' ') + '\\n'); console.log(fs.readF
   const sent = get('sent');
   for (const part of ['fact 1', '--archived', 'fake/model']) assert.ok(sent.includes(part), `${part} was not sent`);
   for (const leak of ['abc123', 'ghp_0123', '<think>', 'CLIENTWORD', 'OWNOUTPUT', 'BUILTIN', 'CHILDWORD']) assert.ok(!sent.includes(leak), `${leak} was sent`);
+  assert.equal(sent.split('Your previous answer was refused').length, 2, 'the second try must say what was wrong');
   assert.ok(!get('dreams/.dreams/scanned'), 'a failed run counts as read');
 
   // A good answer: the retired line moves, the page appears, the preference waits.

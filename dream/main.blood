@@ -98,16 +98,20 @@ fn Place.ask(p: Place, name: str, notes: Notes, lot: str, c: Cleaner, mut user: 
     }
     let prompt = c.clean("Project: $name. Today: ${p.today}.\n\n<summary>\n${std.text.join(notes.summary, "\n")}\n</summary>\n\n<pages>$pages\n</pages>\n\n<conversations>\n$lot\n</conversations>\n\nWrite the notes now.")
     for model in p.model_list()? {
+        let again = "" // says what was wrong; an identical prompt can get the same answer from a gateway cache
         for _ in 0..2 {
             // -m because --agent does not carry a model, --archived to stay out of the session lists.
-            let r = run("opencode", ["run", "--agent", "dream-notes", "-m", model.clone(), "--archived", "--title", "dream $name ${p.today}", prompt.clone()], p.root, 15 * MINUTE)
+            let r = run("opencode", ["run", "--agent", "dream-notes", "-m", model.clone(), "--archived", "--title", "dream $name ${p.today}", "$prompt$again"], p.root, 15 * MINUTE)
             if !r.ok { say("$name: $model failed: ${tail(r.err.trim(), 200)}"); break }
             try {
                 let a = parse(c.clean(r.out))?
                 let merged = notes.merge(a, p.today)?
                 for u in a.user { user.push(u.clone()) }
                 return merged
-            } catch { Oops { why } => say("$name: answer refused, $why") }
+            } catch { Oops { why } => {
+                say("$name: answer refused, $why")
+                again = "\n\nYour previous answer was refused: $why. Follow the exact shape, from === SUMMARY to === END."
+            } }
         }
     }
     fail Oops { why: "no model gave a usable answer" }
