@@ -20,21 +20,21 @@ writes what the plugin reads.
 | Path | Role |
 |---|---|
 | `.opencode/plugins/dream-memory.js` | the hook and the `/dream` command, loaded by OpenCode |
-| `dream/dream` | entry point: guard, subcommands, then `dream-write` |
-| `dream/dream-write` | reads sessions, calls the model, checks the answer, writes |
-| `dream/dream-status` | one screen of state, read-only |
+| `dream/main.blood` | subcommands, reading sessions, calling the model |
+| `dream/notes.blood` | checks an answer and merges it: the rules that protect the notes |
+| `dream/store.blood` | files, project list, names, git |
+| `dream/text.blood` | redaction, globs, JSONC |
+| `dream/home_memory.blood` | the `experimental.home_memory` guard |
 | `dream/agents/dream-notes.md` | the prompt, with every tool denied |
 | `dream/systemd/` | the 04:30 timer |
 | `scripts/check-plugin.mjs` | assertions on the hook: scope, isolation, budget, guard, skips |
-| `scripts/check-write.py` | the writer against a fake opencode: leaks, bad answers, twins |
-| `scripts/check-discover.sh` | `dream discover` output and error paths |
-| `scripts/check-home-memory.sh` | `dream` and `dream corpus` stay off under the guard |
+| `scripts/check-dream.mjs` | the binary against a fake opencode: leaks, bad answers, twins, guard |
 | `install.sh` | installs the plugin and the job; downloads the archive when piped |
 | `package.json` | npm metadata; `main` and `exports` point at the plugin file |
 
 ## Hard rules
 
-- **`/dream` stays read-only.** It runs `dream-status` and sends one prompt; it
+- **`/dream` stays read-only.** It runs `dream status` and sends one prompt; it
   never runs `dream`, `dream corpus` or `dream reset`, and it never switches the
   session agent or model. The command registers only when `ctx.command.transform`
   exists, and a failure there must not cost the memory hooks.
@@ -63,16 +63,16 @@ writes what the plugin reads.
   report the dropped count. The sum is bounded by construction; never let one
   part borrow another's budget.
 - **The model never writes a file.** `dream-notes` denies every tool and
-  `dream-write` applies the answer. A line that leaves a summary goes to
+  `dream` applies the answer. A line that leaves a summary goes to
   `archive.md`, a page only grows, a refused answer changes nothing and keeps the
   cursor. Never let the model edit `$DREAM_HOME`.
 - **One project per call.** A call carries the notes and sessions of one project,
   so nothing crosses from one client to another. Exclusions in `dream-projects`
   win over everything.
 - **Shared memory is written by the user.** The job only adds to `PROPOSED.md`.
-- **The writer knows the reader's cuts.** `SUMMARY_MAX` in `dream-write` stays
+- **The writer knows the reader's cuts.** `SUMMARY_MAX` in `dream/notes.blood` stays
   below `PROJECT_MAX` in `dream-memory.js`. Change them together, with the README.
-- **One name per project.** `dream-write` records name to directory in
+- **One name per project.** `dream` records name to directory in
   `projects.json` and the plugin reads it. Change `name_for` and `projectName`
   together.
 - **The plugin file must stay tracked.** A global `~/.gitignore` entry for
@@ -83,7 +83,7 @@ writes what the plugin reads.
   keeps the scripted pass out of the session lists. Never remove either flag
   from `dream`.
 - **The job never reads its own sessions.** They are output, not source;
-  `dream-write` skips any session whose agent starts with `dream-`.
+  `dream` skips any session whose agent starts with `dream-`.
 - **The memory file holds no secrets.** The corpus comes from real sessions; a
   password pasted in a chat must never reach `MEMORY.md`.
 - **The install script never overwrites user data.** `MEMORY.md`,
@@ -100,7 +100,7 @@ writes what the plugin reads.
 
 ```bash
 git add -f .opencode/plugins/dream-memory.js   # a global .gitignore hides .opencode
-npm test              # hook, writer, discover and home-memory checks
+npm test              # plugin checks, blood test, build, then the binary end to end
 sh -n install.sh      # installer syntax
 node --check .opencode/plugins/dream-memory.js
 ```

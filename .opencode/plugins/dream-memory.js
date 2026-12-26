@@ -22,7 +22,7 @@
 //   MEMORY.md                facts true in every project
 //   projects/<name>/MEMORY.md summary of one project, injected
 //   projects/<name>/*.md      detail, only listed: the agent reads them on demand
-//   projects.json             <name> -> project directory, written by dream-write
+//   projects.json             <name> -> project directory, written by dream
 //
 // <name> is the base name of the project directory, unless projects.json gives
 // that name to another directory: two folders called the same share nothing.
@@ -39,12 +39,13 @@ const HOME = process.env.DREAM_HOME || path.join(os.homedir(), 'dreams');
 // The status script ships in this package under dream/. install.sh also copies
 // it to PATH, which is the only copy left when the plugin file itself was
 // copied into ~/.config/opencode/plugins instead of loaded from the package.
-const STATUS_SCRIPT = fileURLToPath(new URL('../../dream/dream-status', import.meta.url));
+// The binary built next to this file in a clone, else the installed one.
+const DREAM_BIN = fileURLToPath(new URL('../../dream/dream', import.meta.url));
 const DREAM_PROMPT =
   'Here is the current state of the dream job. Summarize it in three lines, and\n' +
   'name the one thing that looks wrong or missing. Do not run anything.';
 
-// Cut points, not writer budgets: dream-write stays below them. Shared memory is injected into every session,
+// Cut points, not writer budgets: dream stays below them. Shared memory is injected into every session,
 // so its share is the smaller one.
 const ROOT_MAX = 1000;
 const PROJECT_MAX = 3000;
@@ -335,13 +336,11 @@ function memoryBlock(directory) {
 }
 
 function statusOutput() {
-  const inPackage = fs.existsSync(STATUS_SCRIPT);
-  const file = inPackage ? 'sh' : 'dream-status';
-  const args = inPackage ? [STATUS_SCRIPT] : [];
+  const file = fs.existsSync(DREAM_BIN) ? DREAM_BIN : 'dream';
   return new Promise((resolve, reject) => {
-    execFile(file, args, { timeout: 15000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
+    execFile(file, ['status'], { timeout: 15000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
       if (error) {
-        reject(new Error(`dream-status failed: ${String(stderr || error.message).trim()}`));
+        reject(new Error(`dream status failed: ${String(stderr || error.message).trim()}`));
         return;
       }
       resolve(stdout.trim());

@@ -28,6 +28,12 @@ jobs:
       - name: Install
         run: npm install --no-audit --no-fund
 
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.22/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
       - name: Read the version
         id: local
         run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"

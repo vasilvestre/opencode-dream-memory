@@ -19,8 +19,9 @@ memory it just read.
 
 ## Install
 
-Requirements: `opencode` and `python3` on `PATH`, `curl` or `wget` to download, and
-systemd for the timer. `dream discover` also needs the `sqlite3` command.
+Requirements: `opencode` and [`blood`](https://github.com/anomalyco/blood)
+(it compiles `dream` during the install) on `PATH`, `curl` or `wget` to download, and
+systemd for the timer.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/vasilvestre/opencode-dream-memory/main/install.sh | sh
@@ -106,7 +107,7 @@ ln -sf "$PWD/.opencode/plugins/dream-memory.js" ~/.config/opencode/plugins/dream
 
 For each followed project with new sessions, `dream` sends the model the current
 notes and the new conversations, in slices of 25 000 characters, one call at a
-time. The model has no tools: it only answers with text. The script checks that
+time. The model has no tools: it only answers with text. `dream` checks that
 answer and writes the files itself:
 
 - a line that leaves the summary moves to `archive.md`, it is never deleted;
@@ -280,7 +281,7 @@ and that flag beats the agent's pinned model. Override the file path with
 | `dream` | reads new sessions and writes the notes |
 | `dream corpus` | prints what would be sent, no model, no write |
 | `dream status` | one screen of state, read-only |
-| `dream discover` | lists the git repositories opencode saw but the project list omits |
+| `dream discover` | lists the projects with recent sessions that the list does not follow |
 | `dream reset` | deletes every note and cursor under `DREAM_HOME` |
 
 `dream reset` asks for confirmation; add `--yes` to skip it. It never touches
@@ -288,12 +289,14 @@ your projects, and it refuses a `DREAM_HOME` that does not look like a dream
 home. When `$DREAM_HOME` is a git repo, the preimage commits keep the old
 content one `git checkout` away.
 
-`dream-write` and `dream-status` are the scripts behind these commands.
+It is one binary, written in Blood; the sources are in `dream/*.blood`. Build it
+in a clone with `npm run build`. Blood breaks compatibility between releases, so
+`dream/package.blood` pins the version.
 
 The plugin also registers the `/dream` slash command. It asks the model to
-summarize the state printed by `dream-status` in three lines and name the one
-thing that looks wrong or missing. It runs the script from the package, or
-`dream-status` from `PATH` when `install.sh` copied the plugin file away from it.
+summarize the state printed by `dream status` in three lines and name the one
+thing that looks wrong or missing. It runs the binary built in a clone, else `dream` from
+`PATH`.
 The command is read-only and never starts the job.
 
 ## Test
@@ -312,16 +315,12 @@ JSONC parsing, project config precedence, toggling back on the next request,
 the one-time transition log, the child session and dream agent skips, and the
 options that override them. It also checks that the `/dream` command registers,
 embeds the status output in one prompt, and that a broken command API does not
-cost the memory hooks. Then `scripts/check-write.py` runs the writer against a
+cost the memory hooks. Then `scripts/check-dream.mjs` runs the binary against a
 fake `opencode`: excluded projects, child sessions and secrets are never sent, a
 torn or lossy answer changes nothing, no summary line disappears, a session is
-not read twice, and two folders with the same name keep separate notes. The last check proves `dream` and `dream corpus` exit 0 and write
-nothing while `home_memory` is enabled, and that `status`, `reset` and
-`discover` still work.
-
-The script checks pin `OPENCODE_FLAGS=-home_memory` and use a temporary
-`XDG_CONFIG_HOME`, so a host config with `home_memory: true` does not disable
-them.
+not read twice, and two folders with the same name keep separate notes. It also proves
+that `dream` and `dream corpus` do nothing while `home_memory` is on. `blood test`
+covers the parsing and merging rules.
 
 ## Licence
 

@@ -26,11 +26,14 @@
     "./plugin": "./.opencode/plugins/dream-memory.js"
   },
   "scripts": {
-    "test": "node scripts/check-plugin.mjs && python3 scripts/check-write.py && sh scripts/check-discover.sh && sh scripts/check-home-memory.sh"
+    "build": "cd dream && blood pkg fetch && blood build --release -o dream",
+    "test": "node scripts/check-plugin.mjs && npm run build && (cd dream && blood test) && node scripts/check-dream.mjs"
   },
   "files": [
     ".opencode/",
     "dream/",
+    "!dream/dream",
+    "!dream/.blood",
     "install.sh",
     "LICENSE"
   ],

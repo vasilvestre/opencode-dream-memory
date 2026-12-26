@@ -24,8 +24,7 @@ MODELS="$HOME/.config/opencode/dream-models"
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 command -v opencode >/dev/null || { echo "install: opencode is not on PATH" >&2; exit 1; }
-command -v python3 >/dev/null || { echo "install: python3 is not on PATH" >&2; exit 1; }
-command -v sqlite3 >/dev/null || echo "install: sqlite3 is not on PATH, 'dream discover' will not run" >&2
+command -v blood >/dev/null || { echo "install: blood is not on PATH, it compiles dream" >&2; exit 1; }
 
 # A piped install has no dream/ next to the script, so fetch the archive.
 if [ ! -d "$ROOT/dream" ]; then
@@ -47,12 +46,11 @@ SRC=$ROOT/dream
 
 mkdir -p "$BIN" "$AGENTS" "$UNITS" "$PLUGINS" "$(dirname "$LIST")" "$HOME_DREAM/.dreams" "$HOME_DREAM/projects"
 
-for f in dream dream-write dream-status; do
-  install -m 755 "$SRC/$f" "$BIN/$f"
-done
+(cd "$SRC" && blood pkg fetch && blood build --release -o dream)
+install -m 755 "$SRC/dream" "$BIN/dream"
 install -m 644 "$SRC/agents/dream-notes.md" "$AGENTS/dream-notes.md"
-# Replaced by dream-write and dream-notes in 0.7.
-rm -f "$BIN/dream-corpus" "$AGENTS/dream-light.md" "$AGENTS/dream-deep.md"
+# Replaced by the dream binary and dream-notes in 0.7.
+rm -f "$BIN/dream-corpus" "$BIN/dream-status" "$AGENTS/dream-light.md" "$AGENTS/dream-deep.md"
 # One copy only: a second file with the same id makes OpenCode drop every plugin.
 # An existing symlink stays, so a developer keeps editing the file they cloned.
 [ -L "$PLUGINS/dream-memory.js" ] ||
@@ -93,7 +91,7 @@ fi
 systemctl --user daemon-reload 2>/dev/null || true
 
 echo "installed:"
-echo "  $BIN/dream{,-write,-status}"
+echo "  $BIN/dream"
 echo "  $AGENTS/dream-notes.md"
 echo "  $PLUGINS/dream-memory.js"
 echo "  $UNITS/dream.{service,timer}"

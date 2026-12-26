@@ -1,0 +1,299 @@
+namespace dream
+
+// Turns past OpenCode sessions into notes, one project at a time.
+//
+// The model only answers with text. This program checks the answer, then writes: a note is never
+// deleted, it moves to archive.md. A project whose answer is refused keeps its files and its cursor,
+// so the next run reads the same sessions again.
+
+const LOT: u64 = 25000         // bytes of conversation per model call
+const MESSAGE_MAX: u64 = 4000  // a longer message keeps its head and its tail
+const SESSION_MAX: u64 = 40000 // a longer session keeps its tail
+const PAGES_MAX: u64 = 20000   // existing pages shown to the model
+const HOUR: i64 = 3600000
+const CATCH_UP: i64 = 14 * 24 * 3600000
+
+struct Work { name: str, path: str, since: i64, texts: Vec<str>, broken: bool }
+
+/// Top-level sessions updated after `since`, newest first.
+fn sessions(since: i64) -> Vec<std.json.Value> needs { Os } fails { Oops } {
+    let out: Vec<std.json.Value> = []
+    let query = "order=desc"
+    loop {
+        let page = opencode(["api", "GET", "/api/session?limit=100&$query"])?
+        let data = at(page, ["data"])
+        for i in 0..data.len() {
+            let s = data.at_view(i) ?? continue
+            if number_at(s, ["time", "updated"]) <= since { return out }
+            let child = !text_at(s, ["metadata", "parentSessionID"]).is_empty()
+                || (!text_at(s, ["parentID"]).is_empty() && !is_set(at(s, ["fork"])))
+            if child || is_set(at(s, ["metadata", "homeMemoryMaintenance"])) || text_at(s, ["agent"]).starts_with("dream-") { continue }
+            out.push(s.to_owned())
+        }
+        let next = text_at(page, ["cursor", "next"])
+        if next.is_empty() || data.len() == 0 { return out }
+        query = "cursor=$next"
+    }
+}
+
+fn is_set(v: std.json.Value) -> bool { match v { .Null => false, .Bool { value } => value, _ => true } }
+
+fn conversation(id: str, title: str, since: i64, until: i64, c: Cleaner) -> str needs { Os } fails { Oops } {
+    let messages = at(opencode(["session", "export", id.clone()])?, ["messages"])
+    let out = ""
+    let asked = false
+    for i in 0..messages.len() {
+        let m = messages.at_view(i) ?? continue
+        let when = number_at(m, ["time", "created"])
+        let who = text_at(m, ["type"])
+        if when <= since || when > until || (who != "user" && who != "assistant") { continue }
+        let said = text_at(m, ["text"])
+        if who == "assistant" {
+            let parts = at(m, ["content"])
+            let texts: Vec<str> = []
+            for k in 0..parts.len() { if parts.at_view(k) is .Some(x) { if text_at(x, ["type"]) == "text" { texts.push(text_at(x, ["text"])) } } }
+            said = std.text.join(texts, "\n")
+        }
+        let text = c.clean(said).trim()
+        if text.is_empty() { continue }
+        if text.len() > MESSAGE_MAX { text = "${head(text, 1500)}\n[cut]\n${tail(text, 2500)}" }
+        if who == "user" { asked = true }
+        out.push("[${day_of(when)}] $who: $text\n")
+    }
+    if asked { "\n--- conversation: ${c.clean(title)}\n${tail(out, SESSION_MAX)}" } else { "" }
+}
+
+fn lots(texts: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [""]
+    for t in texts {
+        for l in t.lines() {
+            let last = out.len() - 1
+            if !out[last].is_empty() && out[last].len() + l.len() > LOT { out.push("$l\n") } else { out[last].push("$l\n") }
+        }
+    }
+    out
+}
+
+/// The `notes` line of dream-models, or the older `light` one, tried left to right.
+/// Never a free model by default: it may train on what it reads.
+fn Place.model_list(p: Place) -> Vec<str> needs { std.sys.Fs } fails { Oops } {
+    let text = read(p.models)?
+    for stage in ["notes", "light"] {
+        for raw in text.lines() {
+            let words: Vec<str> = []
+            for w in without_comment(raw).replace("\t", " ").split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+            if words.len() > 1 && words[0] == stage { return words.slice(1, words.len()) }
+        }
+    }
+    ["opencode-go/deepseek-v4.1-flash", "opencode-go/deepseek-v4-pro"]
+}
+
+fn Place.ask(p: Place, name: str, notes: Notes, lot: str, c: Cleaner, mut user: Vec<str>) -> Notes needs { Os } fails { Oops } {
+    let pages = ""
+    let shown: u64 = 0
+    for page in notes.pages {
+        if page.name == "archive" { continue }
+        pages.push("\n--- page ${page.name}\n${if shown < PAGES_MAX { tail(page.text, PAGES_MAX - shown) } else { "(not shown)" }}")
+        shown = shown + page.text.len()
+    }
+    let prompt = c.clean("Project: $name. Today: ${p.today}.\n\n<summary>\n${std.text.join(notes.summary, "\n")}\n</summary>\n\n<pages>$pages\n</pages>\n\n<conversations>\n$lot\n</conversations>\n\nWrite the notes now.")
+    for model in p.model_list()? {
+        for _ in 0..2 {
+            // -m because --agent does not carry a model, --archived to stay out of the session lists.
+            let r = run("opencode", ["run", "--agent", "dream-notes", "-m", model.clone(), "--archived", "--title", "dream $name ${p.today}", prompt.clone()], p.root, 15 * MINUTE)
+            if !r.ok { say("$name: $model failed: ${tail(r.err.trim(), 200)}"); break }
+            try {
+                let a = parse(c.clean(r.out))?
+                let merged = notes.merge(a, p.today)?
+                for u in a.user { user.push(u.clone()) }
+                return merged
+            } catch { Oops { why } => say("$name: answer refused, $why") }
+        }
+    }
+    fail Oops { why: "no model gave a usable answer" }
+}
+
+/// What each followed project said since its last run, oldest first.
+fn Place.gather(p: Place, now: i64, mut names: Map<str, str>, c: Cleaner) -> Vec<Work> needs { Os } fails { Oops } {
+    let rules = p.rules()?
+    let hours = std.num.parse_i64(setting("DREAM_SINCE_HOURS", "24")) ?? 24
+    let first = now - hours * HOUR // for a project with no cursor yet
+    let oldest = now - CATCH_UP
+    // Listing two weeks of sessions is slow: start at the last run where every project succeeded,
+    // and at least at `first` for a project added since.
+    let start = std.num.max(p.mark("scanned")? ?? oldest, oldest)
+    let work: Vec<Work> = []
+    let roots: Map<str, str> = Map.new()
+    for s in sessions(std.num.min(start, first))? {
+        let dir = text_at(s, ["location", "directory"])
+        if dir.is_empty() || rules.drops(dir) { continue }
+        if !roots.contains(dir) { roots.insert(dir.clone(), project_of(dir)) }
+        let path = roots.lookup(dir) ?? dir
+        if !p.follows(rules, path) { continue }
+        let name = name_for(path, mut names)
+        let known = work.find_index({ w => w.name == name })
+        if known.is_none() {
+            let since = match p.mark("last-run/$name")? { .Some(seen) => std.num.max(seen, oldest), .None => first }
+            work.push(Work { name: name.clone(), path, since, texts: [], broken: false })
+        }
+        let i = known ?? work.len() - 1
+        if number_at(s, ["time", "updated"]) <= work[i].since { continue }
+        let id = text_at(s, ["id"])
+        try {
+            let text = conversation(id, text_at(s, ["title"]), work[i].since, now, c)?
+            if !text.is_empty() { work[i].texts.push(text) }
+        } catch { Oops { why } => { say("$name: skip session $id, $why"); work[i].broken = true } }
+    }
+    for w in mut work { w.texts.reverse() }
+    work
+}
+
+fn Place.corpus(p: Place) -> u8 needs { Os } fails { Oops } {
+    let names = p.names()?
+    for w in p.gather(now_ms(), mut names, Cleaner.new()?)? {
+        if w.texts.is_empty() { continue }
+        print("##### ${w.name} (${w.path}): ${lots(w.texts).len()} call(s)")
+        for t in w.texts { print(t) }
+    }
+    0
+}
+
+fn Place.write_all(p: Place) -> u8 needs { Os } fails { Oops } {
+    let _ = p.rules()?
+    try { std.sys.Fs.make_dir_all("${p.root}/.dreams/last-run")? } catch { std.sys.IoError { kind, .. } => fail Oops { why: "cannot write in ${p.root}: ${kind.message()}" } }
+    let lock = try { std.sys.Fs.open("${p.root}/.dreams/run.lock", std.sys.OpenHow.ReadWriteCreate)? } catch { std.sys.IoError { kind, .. } => fail Oops { why: "cannot lock ${p.root}: ${kind.message()}" } }
+    defer { std.sys.Fs.close_quiet(move lock) }
+    let free = try std.sys.Fs.lock(lock, std.os.FlockMode.ExclusiveNonBlocking)
+    if free.is_err() { say("another run is in progress"); return 0 }
+
+    let c = Cleaner.new()?
+    let now = now_ms()
+    let names = p.names()?
+    let work = p.gather(now, mut names, c)?
+    let failed = false
+    let any = false
+    for w in work {
+        if w.broken { failed = true }
+        if !w.texts.is_empty() { any = true }
+        // A project that fails tonight resumes from here.
+        if p.mark("last-run/${w.name}")?.is_none() { p.set_mark("last-run/${w.name}", w.since)? }
+    }
+    if any { p.commit("dream: before ${p.today}"); p.save_names(names)? } else { say("nothing new") }
+    for w in work {
+        if w.texts.is_empty() { continue }
+        let parts = lots(w.texts)
+        try {
+            let notes = p.load(w.name)?
+            let user: Vec<str> = []
+            for i in 0..parts.len() {
+                say("${w.name}: ${i + 1}/${parts.len()}")
+                notes = p.ask(w.name, notes, parts[i], c, mut user)?
+            }
+            p.save(w.name, notes)?
+            p.propose(user)?
+            // An unreadable session is reported once; retrying it forever would block the rest.
+            p.set_mark("last-run/${w.name}", now)?
+            p.commit("dream: ${w.name} ${p.today}")
+        } catch { Oops { why } => { say("${w.name}: nothing written, $why"); failed = true } }
+    }
+    if failed { return 1 }
+    p.set_mark("scanned", now)?
+    0
+}
+
+/// Projects with recent sessions that the list does not follow.
+fn Place.discover(p: Place) -> u8 needs { Os } fails { Oops } {
+    let rules = p.rules()?
+    let seen: Vec<str> = []
+    for s in sessions(now_ms() - CATCH_UP)? {
+        let path = text_at(s, ["location", "directory"])
+        if !path.is_empty() && !seen.contains(path) { seen.push(path) }
+    }
+    let out: Vec<str> = []
+    for dir in seen {
+        let path = project_of(dir)
+        if !out.contains(path) && !p.follows(rules, path) { out.push(path) }
+    }
+    out.sort()
+    for path in out { print(path) }
+    0
+}
+
+fn Place.status(p: Place) -> u8 needs { Os } fails { Oops } {
+    let timer = run("systemctl", ["--user", "is-active", "dream.timer"], "", MINUTE).out.trim()
+    print("root:  ${p.root}")
+    print("timer: ${if timer.is_empty() { "inactive" } else { timer }}")
+    print("shared: ${read("${p.root}/MEMORY.md")?.len()} / 1000 bytes")
+    print("waiting for your approval in PROPOSED.md: ${bullets(read("${p.root}/PROPOSED.md")?).len()}")
+    print("\nprojects (summary / 3000 bytes, pages, last run):")
+    for name in names_in("${p.root}/projects") {
+        let notes = try { p.load(name)? } catch { Oops { why } => { print("  $name: $why"); continue } }
+        let last = match p.mark("last-run/$name")? { .Some(ms) => "${day_of(ms)} ${std.time.format_civil(local_time(ms), "%H:%M")}", .None => "never" }
+        print("  $name: ${size(notes.summary)}, ${notes.pages.len()} page(s), $last")
+    }
+    print("\nfollowed (${p.list}):")
+    for raw in read(p.list)?.lines() { if !without_comment(raw).is_empty() { print("  ${without_comment(raw)}") } }
+    0
+}
+
+/// Only $DREAM_HOME, and only when it looks like one: a mistyped DREAM_HOME must not delete something else.
+fn Place.reset(p: Place, yes: bool) -> u8 needs { Os } fails { Oops } {
+    if !p.root.starts_with("/") || p.root == "/" || p.root == p.home || !(std.sys.Fs.exists("${p.root}/.dreams") ?? false) {
+        fail Oops { why: "${p.root} does not look like a dream home, refusing" }
+    }
+    if !yes {
+        std.sys.Stdio.eprintln("Delete every note under ${p.root}? [y/N]")
+        let b = std.bytes.Bytes.new()
+        let _ = std.sys.Stdio.read_in(mut b) ?? 0
+        let answer = (b.to_str() ?? "").trim()
+        if answer != "y" && answer != "Y" && answer != "yes" { fail Oops { why: "reset cancelled" } }
+    }
+    for f in ["MEMORY.md", "DREAMS.md", "PROPOSED.md", "projects.json", "dreaming", "projects", ".dreams"] {
+        let path = "${p.root}/$f"
+        if !(std.sys.Fs.exists(path) ?? false) { continue }
+        try { if f.ends_with(".md") || f.ends_with(".json") { std.sys.Fs.remove(path)? } else { std.sys.Fs.remove_tree(path)? } }
+        catch { std.sys.IoError { kind, .. } => fail Oops { why: "cannot delete $path: ${kind.message()}" } }
+    }
+    try { std.sys.Fs.make_dir_all("${p.root}/projects")?; std.sys.Fs.make_dir_all("${p.root}/.dreams")? } catch { std.sys.IoError { .. } => fail Oops { why: "cannot write in ${p.root}" } }
+    write("${p.root}/MEMORY.md", "# Shared memory\n\nFacts true in every project, one per line. Project facts live in\n`projects/<project>/MEMORY.md`.\n")?
+    say("reset done, ${p.root} is empty")
+    0
+}
+
+const USAGE: str = r#"usage: dream            read new sessions, call the model, write notes
+       dream corpus     print what would be sent, no model, no write
+       dream status     one screen of state, read-only
+       dream discover   projects with recent sessions the list does not follow
+       dream reset      delete every note (asks first, --yes to skip)"#
+
+fn start(args: Vec<str>) -> u8 needs { Os } fails { Oops } {
+    let p = Place.find()
+    let verb = args.get(0) ?? ""
+    match verb {
+        "status" => p.status()?,
+        "discover" => p.discover()?,
+        "reset" => p.reset((args.get(1) ?? "") == "--yes")?,
+        "" | "corpus" => {
+            if p.home_memory(std.sys.Fs.resolve(".") ?? "/") {
+                say("disabled while experimental.home_memory is enabled in OpenCode, which keeps its own notes")
+                return 0
+            }
+            if verb == "corpus" { p.corpus()? } else { p.write_all()? }
+        }
+        "help" | "-h" | "--help" => { print(USAGE); 0 }
+        _ => { say("unknown command '$verb'"); std.sys.Stdio.eprintln(USAGE); 2 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { start(std.os.args())? } catch { Oops { why } => { say(why); 1 } }
+    }
+}
+
+test "slices" {
+    let long = std.text.repeat("x", 15000)
+    assert lots([]).len() == 1
+    assert lots(["a\nb"]) == ["a\nb\n"]
+    assert lots(["$long\n$long\n"]).len() == 2
+}

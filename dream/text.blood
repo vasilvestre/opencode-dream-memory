@@ -1,0 +1,155 @@
+namespace dream
+
+/// A reason to stop, or to refuse an answer, in one sentence.
+@derive(std.Show)
+pub struct Oops { why: str }
+
+/// What must not leave the machine, nor enter a note.
+struct Cleaner { labelled: regex.Matcher, keys: regex.Matcher, long: regex.Matcher, tag: regex.Matcher }
+
+fn matcher(pattern: str) -> regex.Matcher fails { Oops } {
+    try { regex.Matcher.compile(pattern, regex.CompileOptions {})? } catch { regex.Refused { why, .. } => fail Oops { why: "bad pattern $pattern: $why" } }
+}
+
+fn Cleaner.new() -> Cleaner fails { Oops } {
+    Cleaner {
+        labelled: matcher(r#"(?i)((?:api[_-]?key|token|password|passwd|secret|bearer)\s*["']?\s*[:=]\s*["']?|bearer\s+)[^\s"']+"#)?,
+        keys: matcher(r#"\b(?:sk-|ok_live_|gh[pousr]_|github_pat_|glpat-|xox[a-z]-|AKIA)[\w-]{8,}"#)?,
+        long: matcher(r#"[A-Za-z0-9_-]{32,}"#)?,
+        // Some providers end the reasoning at a literal tag, which tears the answer.
+        tag: matcher(r#"(?i)</?\s*(?:think|thinking|thought|reasoning|purpose)\b[^>\n]*>"#)?,
+    }
+}
+
+/// `s` with every match replaced. `keep_label` leaves the first group in place; `keys_only` spares plain long words.
+fn redact(s: str, m: regex.Matcher, by: str, keep_label: bool, keys_only: bool) -> str {
+    let out = std.text.with_capacity(s.len())
+    let at: u64 = 0
+    for c in m.captures_all(s) {
+        let (lo, hi) = c.group(0) ?? continue
+        if keys_only && !looks_random(s[lo..hi]) { continue }
+        out.push(s[at..lo])
+        if keep_label { out.push(c.text(s, 1) ?? "") }
+        out.push(by)
+        at = hi
+    }
+    out.push(s[at..s.len()])
+    out
+}
+
+/// A long run mixing cases and digits is a key more often than a word.
+fn looks_random(s: str) -> bool {
+    let digit = false
+    let upper = false
+    let lower = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 48 && b <= 57 { digit = true }
+        if b >= 65 && b <= 90 { upper = true }
+        if b >= 97 && b <= 122 { lower = true }
+    }
+    digit && upper && lower
+}
+
+fn Cleaner.clean(c: Cleaner, s: str) -> str {
+    let a = redact(s, c.labelled, "[redacted]", true, false)
+    let b = redact(a, c.keys, "[redacted]", false, false)
+    let d = redact(b, c.long, "[redacted]", false, true)
+    redact(d, c.tag, "[reasoning tag]", false, false)
+}
+
+fn head(s: str, n: u64) -> str { if s.len() <= n { s.clone() } else { s[0..s.floor_char_boundary(n)].clone() } }
+
+fn tail(s: str, n: u64) -> str { if s.len() <= n { s.clone() } else { s[s.floor_char_boundary(s.len() - n)..s.len()].clone() } }
+
+/// `*` matches anything, `/` included. ponytail: no `?` nor `[..]`, add them if a project list needs one.
+fn glob(pattern: str, s: str) -> bool {
+    let parts = pattern.split("*")
+    if parts.len() == 1 { return pattern == s }
+    let last = parts.len() - 1
+    if !s.starts_with(parts[0]) { return false }
+    let at = parts[0].len()
+    for i in 1..last { at = (s.find_from(parts[i], at) ?? return false) + parts[i].len() }
+    s.len() >= at + parts[last].len() && s.ends_with(parts[last])
+}
+
+/// JSON out of JSONC: comments and trailing commas removed, strings left alone.
+fn strip_jsonc(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    let n = s.len()
+    let comma = false
+    while i < n {
+        let c = s.byte(i)
+        if c == 47 && i + 1 < n && s.byte(i + 1) == 47 {
+            while i < n && s.byte(i) != 10 { i = i + 1 }
+            continue
+        }
+        if c == 47 && i + 1 < n && s.byte(i + 1) == 42 {
+            i = (s.find_from("*/", i + 2) ?? n - 2) + 2
+            continue
+        }
+        if c <= 32 { out.push_byte(c); i = i + 1; continue }
+        if comma && c != 125 && c != 93 { out.push_byte(44) }
+        comma = false
+        if c == 44 { comma = true; i = i + 1; continue }
+        out.push_byte(c)
+        i = i + 1
+        if c == 34 {
+            while i < n {
+                let b = s.byte(i)
+                out.push_byte(b)
+                i = i + 1
+                if b == 92 && i < n { out.push_byte(s.byte(i)); i = i + 1 } else if b == 34 { break }
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn json(s: str) -> std.json.Value fails { Oops } {
+    let bytes: [u8] = s
+    try { std.json.decode_value_bytes(bytes, 256)? } catch { std.json.Bad { .. } => fail Oops { why: "unreadable JSON" } }
+}
+
+/// The value at `path`, or null. The forgiving read of an answer whose shape may change.
+fn at(v: std.json.Value, path: [str]) -> std.json.Value {
+    let here = v.clone()
+    for key in path { here = here.get(key) ?? return std.json.Value.Null }
+    here
+}
+
+fn text_at(v: std.json.Value, path: [str]) -> str { at(v, path).as_str() ?? "" }
+
+fn number_at(v: std.json.Value, path: [str]) -> i64 { (at(v, path).as_f64() ?? 0.0).to_i64() }
+
+test "secrets and reasoning tags" {
+    let c = Cleaner.new()?
+    assert c.clean("export API_KEY=abc123 ok") == "export API_KEY=[redacted] ok"
+    assert c.clean("Authorization: Bearer abcdef é") == "Authorization: Bearer [redacted] é"
+    assert c.clean("x ghp_0123456789abcdef y") == "x [redacted] y"
+    assert c.clean("id Ab3dEfGhIjKlMnOpQrStUvWxYz0123456789") == "id [redacted]"
+    assert c.clean("dream-memory-opencode-plugin-kit-long-name") == "dream-memory-opencode-plugin-kit-long-name"
+    assert c.clean("cut at <think>here</think>") == "cut at [reasoning tag]here[reasoning tag]"
+}
+
+test "globs" {
+    assert glob("*", "/a/b")
+    assert glob("/a/*", "/a/b/c")
+    assert !glob("/a/*", "/b/a/c")
+    assert glob("*/x-*", "/a/x-1")
+    assert !glob("*/x-*", "/a/y-1")
+    assert !glob("ab*ba", "aba")
+    assert glob("/a", "/a")
+}
+
+test "jsonc" {
+    let v = json(strip_jsonc("{ // c, \n \"a\": [1, 2,], /* , */ \"u\": \"http://x, }\\\"\", }"))?
+    assert text_at(v, ["u"]) == "http://x, }\""
+    assert at(v, ["a"]).len() == 2
+}
+
+test "cuts respect characters" {
+    assert head("éé", 3) == "é"
+    assert tail("éé", 2) == "é"
+}

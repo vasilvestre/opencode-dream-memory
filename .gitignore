@@ -1,5 +1,6 @@
 node_modules/
 .codegraph
 .omo/
-.check-write-*/
-__pycache__/
+dream/dream
+dream/.blood/
+.check-dream-*/
