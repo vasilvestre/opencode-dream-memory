@@ -152,6 +152,28 @@ fn name_for(path: str, mut names: Map<str, str>) -> str {
     name
 }
 
+fn base_of(path: str) -> str { path[(std.text.rfind(path, "/") ?? 0)..path.len()].clone() }
+
+/// A moved folder keeps its notes: same repository, same folder name, and one of the two places is gone.
+/// Anything less certain starts new notes, so two projects never end up sharing them.
+fn name_after_move(path: str, repo: str, mut names: Map<str, str>, repos: Map<str, str>) -> str needs { std.sys.Fs } {
+    let found = ""
+    for name in names.keys_view() {
+        let old = names.lookup(name) ?? ""
+        if old == path { return name.clone() }
+        if repo.is_empty() || base_of(old) != base_of(path) || (repos.lookup(name) ?? "") != repo { continue }
+        // An older session still names the place the folder left.
+        if !there(path) { return name.clone() }
+        if !there(old) { found = name.clone() }
+    }
+    if found.is_empty() { return name_for(path, mut names) }
+    names.insert(found.clone(), path.clone())
+    found
+}
+
+/// Unreadable counts as there: only a folder known to be gone gives up its notes.
+fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? true }
+
 fn Place.names(p: Place) -> Map<str, str> needs { std.sys.Fs } fails { Oops } {
     let out: Map<str, str> = Map.new()
     let text = read("${p.root}/projects.json")?
