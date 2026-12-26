@@ -1,0 +1,379 @@
+#!/usr/bin/env python3
+"""Turn past OpenCode sessions into notes, one project at a time.
+
+The model only answers with text. This script checks the answer, then writes:
+a note is never deleted, it moves to archive.md. A project whose answer fails
+the checks keeps its files and its cursor, so the next run reads it again.
+
+  dream-write            read, call the model, write
+  dream-write --corpus   show what would be sent, no model, no write
+"""
+import datetime, fcntl, fnmatch, functools, json, os, re, subprocess, sys, time
+
+HOME = os.path.expanduser('~')
+CONFIG = os.path.join(HOME, '.config/opencode')
+ROOT = os.environ.get('DREAM_HOME') or os.path.join(HOME, 'dreams')
+LIST = os.environ.get('DREAM_PROJECTS') or os.path.join(CONFIG, 'dream-projects')
+MODELS = os.environ.get('DREAM_MODELS') or os.path.join(CONFIG, 'dream-models')
+DEFAULT_MODELS = ['opencode-go/deepseek-v4.1-flash', 'opencode-go/deepseek-v4-pro']
+TODAY = datetime.date.today().isoformat()
+
+SUMMARY_MAX = 2800      # the plugin cuts a project file at 3 000 characters
+LOT = 25_000            # characters of conversation per model call
+MESSAGE_MAX = 4_000     # a longer message keeps its head and its tail
+SESSION_MAX = 40_000    # a longer session keeps its tail
+PAGES_MAX = 20_000      # existing pages shown to the model
+FIRST_HOURS = float(os.environ.get('DREAM_SINCE_HOURS') or 24)  # project with no cursor yet
+CATCH_UP_DAYS = 14
+
+SECRETS = [
+    (re.compile(r'(?i)((?:api[_-]?key|token|password|passwd|secret|bearer)\s*["\']?\s*[:=]\s*["\']?|bearer\s+)[^\s"\']+'), r'\1[redacted]'),
+    (re.compile(r'\b(?:sk-|ok_live_|gh[pousr]_|github_pat_|glpat-|xox[a-z]-|AKIA)[\w-]{8,}'), '[redacted]'),
+    # A long run mixing cases and digits is a key more often than a word.
+    (re.compile(r'\b(?=[\w-]*\d)(?=[\w-]*[A-Z])(?=[\w-]*[a-z])[\w-]{32,}\b'), '[redacted]'),
+]
+# Some providers end the reasoning at a literal tag, which tears the answer.
+TAG = re.compile(r'</?\s*(?:think|thinking|thought|reasoning|purpose)\b[^>\n]*>', re.I)
+
+
+def log(*a):
+    print('dream:', *a, file=sys.stderr, flush=True)
+
+
+def clean(text):
+    for pattern, by in SECRETS:
+        text = pattern.sub(by, text)
+    return TAG.sub('[reasoning tag]', text)
+
+
+def read(*parts):
+    try:
+        with open(os.path.join(ROOT, *parts), encoding='utf-8') as f:
+            return f.read()
+    except FileNotFoundError:
+        return ''
+
+
+def write(text, *parts):
+    path = os.path.join(ROOT, *parts)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + '.new', 'w', encoding='utf-8') as f:
+        f.write(text)
+    os.replace(path + '.new', path)
+
+
+# --- which projects -------------------------------------------------------
+
+def rules():
+    """dream-projects: a path or a glob per line, `!` excludes and always wins."""
+    keep, drop = [], []
+    with open(LIST, encoding='utf-8') as f:
+        for line in f:
+            line = line.split('#')[0].strip()
+            if line:
+                (drop if line[0] == '!' else keep).append(os.path.expanduser(line.lstrip('!').strip()))
+    return keep, drop
+
+
+def followed(path, keep, drop):
+    if any(fnmatch.fnmatchcase(p, g) for g in drop for p in (path, path + '/')):
+        return False
+    if path in keep:
+        return True
+    # A wildcard never reaches scratch folders, caches or the notes themselves.
+    never = ('/', '/tmp/*', '/var/tmp/*', HOME + '/.cache/*', HOME + '/.local/*', ROOT, ROOT + '/*')
+    return any(fnmatch.fnmatchcase(path, g) for g in keep) and not any(fnmatch.fnmatchcase(path, g) for g in never)
+
+
+@functools.lru_cache(None)
+def project_of(directory):
+    """A worktree shares the notes of its main repository, like the plugin."""
+    r = subprocess.run(['git', '-C', directory, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+                       capture_output=True, text=True)
+    common = r.stdout.strip()
+    return os.path.dirname(common) if common.endswith('/.git') else directory
+
+
+def name_for(path, names):
+    """Two folders called the same never share notes. The plugin reads names too."""
+    for name, owner in names.items():
+        if owner == path:
+            return name
+    base = re.sub(r'[^\w.-]', '-', os.path.basename(path)).lstrip('.') or 'home'
+    name, n = base, 2
+    while name in names:
+        name, n = f'{base}-{n}', n + 1
+    names[name] = path
+    return name
+
+
+# --- what was said --------------------------------------------------------
+
+def opencode_json(*args):
+    r = subprocess.run(['opencode', *args], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if r.returncode:
+        raise RuntimeError(f'opencode {args[0]} {args[1]}: {r.stderr.strip()[:200]}')
+    return json.loads(r.stdout)
+
+
+def sessions(since):
+    """Top-level sessions updated after `since`, newest first."""
+    cursor = ''
+    while True:
+        page = opencode_json('api', 'GET', '/api/session?limit=100&' + (f'cursor={cursor}' if cursor else 'order=desc'))
+        for s in page['data']:
+            if s['time']['updated'] <= since:
+                return
+            meta = s.get('metadata') or {}
+            child = meta.get('parentSessionID') or (s.get('parentID') and not s.get('fork'))
+            if child or meta.get('homeMemoryMaintenance') or (s.get('agent') or '').startswith('dream-'):
+                continue
+            yield s
+        cursor = (page.get('cursor') or {}).get('next')
+        if not cursor or not page['data']:
+            return
+
+
+def conversation(session, since, until):
+    lines, asked = [], False
+    for m in opencode_json('session', 'export', session['id'])['messages']:
+        at = (m.get('time') or {}).get('created', 0)
+        if not since < at <= until or m.get('type') not in ('user', 'assistant'):
+            continue
+        text = m.get('text') if m['type'] == 'user' else '\n'.join(
+            p.get('text', '') for p in m.get('content') or [] if p.get('type') == 'text')
+        text = clean(text or '').strip()
+        if not text:
+            continue
+        if len(text) > MESSAGE_MAX:
+            text = text[:1500] + '\n[cut]\n' + text[-2500:]
+        asked = asked or m['type'] == 'user'
+        lines.append(f"[{datetime.date.fromtimestamp(at / 1000)}] {m['type']}: {text}\n")
+    if not asked:
+        return ''
+    return f"\n--- conversation: {clean(session.get('title') or '')}\n" + ''.join(lines)[-SESSION_MAX:]
+
+
+def lots(text):
+    out = ['']
+    for line in text.splitlines(True):
+        if out[-1] and len(out[-1]) + len(line) > LOT:
+            out.append('')
+        out[-1] += line
+    return out
+
+
+# --- check the answer, then merge -----------------------------------------
+
+class Refused(Exception):
+    pass
+
+
+def bullets(text):
+    return [l.rstrip() for l in text.splitlines() if l.startswith('- ')]
+
+
+def parse(answer):
+    m = re.search(r'^=== SUMMARY[ \t]*\n(.*?)^=== END[ \t]*$', answer, re.S | re.M)
+    if not m:
+        raise Refused('incomplete answer')
+    parts = re.split(r'^=== (.+)$', m[1], flags=re.M)
+    summary, pages, user = parts[0], {}, []
+    for title, body in zip(parts[1::2], parts[2::2]):
+        words = title.split(None, 1)
+        if words[0] == 'PAGE' and len(words) == 2:
+            name = re.sub(r'[^a-z0-9]+', '-', re.sub(r'\.md$', '', words[1].strip().lower())).strip('-')
+            if name in ('', 'memory', 'archive'):
+                raise Refused(f'bad page name {words[1]!r}')
+            pages[name] = pages.get(name, '') + body.strip() + '\n'
+        elif words[0] == 'USER':
+            user += bullets(body)
+        else:
+            raise Refused(f'unknown section {title!r}')
+    if any(l.strip() and not l.startswith('- ') for l in summary.splitlines()):
+        raise Refused('the summary holds something else than notes')
+    if not bullets(summary):
+        raise Refused('empty summary')
+    return bullets(summary), pages, user
+
+
+def merge(notes, answer):
+    """notes: {'MEMORY': [lines], page: text}. Returns new notes and proposals."""
+    summary, pages, user = parse(clean(answer))
+    old = notes['MEMORY']
+    summary = list(dict.fromkeys(summary))
+    gone = [l for l in old if l not in summary]
+    # A night can retire a few lines. Losing a third at once is a torn answer.
+    if len(gone) > max(3, len(old) // 3):
+        raise Refused(f'{len(gone)} of {len(old)} notes would leave the summary')
+    while len('\n'.join(summary)) > SUMMARY_MAX and len(summary) > 1:
+        gone.append(summary.pop())
+    new = dict(notes, MEMORY=summary)
+    if gone:
+        pages['archive'] = '\n'.join(gone) + '\n'
+    for name, body in pages.items():
+        page = new.get(name, '')
+        known = {l.strip() for l in page.splitlines()}
+        fresh = [l for l in body.splitlines() if not l.strip() or l.strip() not in known]
+        if any(l.strip() for l in fresh):
+            new[name] = (page or f'# {name}\n') + f'\n## Noted {TODAY}\n' + '\n'.join(fresh).strip() + '\n'
+    return new, user
+
+
+# --- run ------------------------------------------------------------------
+
+def models():
+    """The `notes` line of dream-models, or the older `light` one."""
+    found = {}
+    if os.path.exists(MODELS):
+        with open(MODELS, encoding='utf-8') as f:
+            for line in f:
+                words = line.split('#')[0].split()
+                if len(words) > 1:
+                    found.setdefault(words[0], words[1:])
+    return found.get('notes') or found.get('light') or DEFAULT_MODELS
+
+
+def ask(name, notes, lot):
+    pages, left = '', PAGES_MAX
+    for page in sorted(set(notes) - {'MEMORY', 'archive'}):
+        pages += f'\n--- page {page}\n{notes[page][-left:] if left > 0 else "(not shown)"}'
+        left -= len(notes[page])
+    prompt = (f'Project: {name}. Today: {TODAY}.\n\n<summary>\n' + '\n'.join(notes['MEMORY']) + '\n</summary>\n\n'
+              f'<pages>{pages}\n</pages>\n\n<conversations>\n{lot}\n</conversations>\n\nWrite the notes now.')
+    for model in models():
+        for _ in range(2):
+            try:
+                r = subprocess.run(['opencode', 'run', '--agent', 'dream-notes', '-m', model, '--archived',
+                                    '--title', f'dream {name} {TODAY}', prompt], cwd=ROOT, timeout=900,
+                                   capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                if r.returncode:
+                    log(f'{name}: {model} failed: {r.stderr.strip()[-200:]}')
+                    break
+                return merge(notes, r.stdout)
+            except subprocess.TimeoutExpired:
+                log(f'{name}: {model} took too long')
+                break
+            except Refused as e:
+                log(f'{name}: answer refused, {e}')
+    raise Refused('no model gave a usable answer')
+
+
+def load(name):
+    folder = os.path.join(ROOT, 'projects', name)
+    files = [f for f in os.listdir(folder) if f.endswith('.md')] if os.path.isdir(folder) else []
+    notes = {f[:-3]: read('projects', name, f) for f in files if f != 'MEMORY.md'}
+    text = read('projects', name, 'MEMORY.md')
+    notes['MEMORY'] = bullets(text)
+    # A file written by hand can hold more than a list. Keep it whole, once.
+    if any(l.strip() and not re.match(r'- |# |## (Facts|Procedures)$', l) for l in text.splitlines()):
+        notes.setdefault('memory-before-pages', text)
+    return notes
+
+
+def save(name, notes):
+    # Pages first: a crash in between leaves a note twice, never nowhere.
+    for page in sorted(notes, key=lambda p: p == 'MEMORY'):
+        text = f'# {name}\n\n' + '\n'.join(notes[page]) + '\n' if page == 'MEMORY' else notes[page]
+        if text != read('projects', name, page + '.md'):
+            write(text, 'projects', name, page + '.md')
+
+
+def propose(lines):
+    known = read('MEMORY.md') + read('PROPOSED.md')
+    fresh = [l for l in dict.fromkeys(lines) if l not in known]
+    if fresh:
+        head = read('PROPOSED.md') or '# Proposed for every project\n\nMove a line to MEMORY.md to accept it, delete it to refuse it.\n\n'
+        write(head + '\n'.join(fresh) + '\n', 'PROPOSED.md')
+
+
+def commit(message):
+    """The history of $DREAM_HOME is the audit trail. Session text stays out."""
+    git = ['git', '-C', ROOT]
+    if subprocess.run(git + ['rev-parse', '--git-dir'], capture_output=True).returncode:
+        return
+    subprocess.run(git + ['add', '-A', '--', '.', ':!.dreams'], capture_output=True)
+    if subprocess.run(git + ['diff', '--cached', '--quiet'], capture_output=True).returncode:
+        if subprocess.run(git + ['commit', '-qm', message], capture_output=True).returncode:
+            log(f'commit failed, check git in {ROOT}')
+
+
+def main(corpus_only):
+    keep, drop = rules()
+    os.makedirs(os.path.join(ROOT, '.dreams', 'last-run'), exist_ok=True)
+    lock = open(os.path.join(ROOT, '.dreams', 'run.lock'), 'w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log('another run is in progress')
+        return 0
+    names = json.loads(read('projects.json') or '{}')
+    now = int(time.time() * 1000)
+    oldest = now - CATCH_UP_DAYS * 86_400_000
+    first = int(now - FIRST_HOURS * 3_600_000)
+    work, since, broken = {}, {}, set()
+    # Listing two weeks of sessions is slow: start at the last run where every
+    # project succeeded, and at least at `first` for a project added since.
+    scanned = read('.dreams', 'scanned').strip()
+    start = max(int(scanned), oldest) if scanned.isdigit() else oldest
+    for s in sessions(min(start, first)):
+        directory = s['location']['directory']
+        path = project_of(directory)
+        if not (followed(path, keep, drop) and followed(directory, keep + [directory], drop)):
+            continue
+        name = name_for(path, names)
+        if name not in since:
+            seen = read('.dreams', 'last-run', name).strip()
+            since[name] = max(int(seen), oldest) if seen.isdigit() else first
+        if s['time']['updated'] <= since[name]:
+            continue
+        try:
+            text = conversation(s, since[name], now)
+        except (RuntimeError, ValueError, KeyError) as e:
+            log(f"{name}: skip session {s['id']}, {e}")
+            broken.add(name)
+            continue
+        if text:
+            work.setdefault(name, []).insert(0, text)   # oldest first
+    if corpus_only:
+        for name, texts in work.items():
+            print(f'##### {name} ({names[name]}): {sum(map(len, texts))} characters, {len(lots("".join(texts)))} call(s)')
+            print(''.join(texts))
+        return 0
+    if not work:
+        if not broken:
+            write(f'{now}\n', '.dreams', 'scanned')
+        log('nothing new')
+        return 0
+    commit(f'dream: before {TODAY}')
+    write(json.dumps(names, indent=1, sort_keys=True) + '\n', 'projects.json')
+    for name, at in since.items():      # a project that fails tonight resumes from here
+        if not read('.dreams', 'last-run', name):
+            write(f'{at}\n', '.dreams', 'last-run', name)
+    failed = 0
+    for name, texts in work.items():
+        notes = load(name)
+        proposals = []
+        try:
+            for i, lot in enumerate(parts := lots(''.join(texts)), 1):
+                log(f'{name}: {i}/{len(parts)}')
+                notes, user = ask(name, notes, lot)
+                proposals += user
+        except Refused as e:
+            log(f'{name}: nothing written, {e}')
+            failed = 1
+            continue
+        save(name, notes)
+        propose(proposals)
+        # An unreadable session is reported once; retrying it forever would block the rest.
+        write(f'{now}\n', '.dreams', 'last-run', name)
+        if name in broken:
+            failed = 1
+        commit(f'dream: {name} {TODAY}')
+    if not failed:
+        write(f'{now}\n', '.dreams', 'scanned')
+    return failed
+
+
+if __name__ == '__main__':
+    sys.exit(main('--corpus' in sys.argv[1:]))

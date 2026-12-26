@@ -20,10 +20,12 @@
 //
 // Layout under $DREAM_HOME (default ~/dreams):
 //   MEMORY.md                facts true in every project
-//   projects/<name>/MEMORY.md facts about one project
+//   projects/<name>/MEMORY.md summary of one project, injected
+//   projects/<name>/*.md      detail, only listed: the agent reads them on demand
+//   projects.json             <name> -> project directory, written by dream-write
 //
-// <name> is the base name of the project directory, the same tag dream-corpus
-// writes into the corpus and dream-deep uses as a file name.
+// <name> is the base name of the project directory, unless projects.json gives
+// that name to another directory: two folders called the same share nothing.
 
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
@@ -42,11 +44,11 @@ const DREAM_PROMPT =
   'Here is the current state of the dream job. Summarize it in three lines, and\n' +
   'name the one thing that looks wrong or missing. Do not run anything.';
 
-// Cut points, not writer budgets: dream-deep is told to stay below them (see
-// dream/agents/dream-deep.md). Shared memory is injected into every session,
+// Cut points, not writer budgets: dream-write stays below them. Shared memory is injected into every session,
 // so its share is the smaller one.
 const ROOT_MAX = 1000;
 const PROJECT_MAX = 3000;
+const PAGES_LISTED = 25;
 
 const HEADER =
   'Cross-session memory, written by a nightly pass from earlier sessions and possibly stale. ' +
@@ -56,7 +58,7 @@ const CONFIG_NAMES = ['opencode.jsonc', 'opencode.json'];
 
 // The dream job's own agents. Injecting the memory they are writing would feed
 // the pass its own output, so they skip by default. `skipAgents: []` clears it.
-const DEFAULT_SKIP_AGENTS = ['dream-light', 'dream-deep'];
+const DEFAULT_SKIP_AGENTS = ['dream-notes'];
 
 // Drop comments and trailing commas so JSONC parses as JSON. Strings are left
 // alone: a // inside a URL is not a comment.
@@ -291,13 +293,42 @@ function read(file, max, label) {
   );
 }
 
+function projectName(directory) {
+  const name = path.basename(directory || '');
+  let owners = {};
+  try {
+    owners = JSON.parse(fs.readFileSync(path.join(HOME, 'projects.json'), 'utf8')) ?? {};
+  } catch {
+    // No map yet, or a broken one: the base name alone decides.
+  }
+  const own = Object.keys(owners).find((key) => owners[key] === directory);
+  if (own) return own;
+  if (!name || name.startsWith('.') || Object.hasOwn(owners, name)) return '';
+  return name;
+}
+
+// The names of the detail pages, so the agent knows they exist.
+function pageList(name) {
+  let files;
+  try {
+    files = fs.readdirSync(path.join(HOME, 'projects', name));
+  } catch {
+    return '';
+  }
+  const pages = files.filter((file) => file.endsWith('.md') && file !== 'MEMORY.md').sort();
+  if (!pages.length) return '';
+  const shown = pages.slice(0, PAGES_LISTED);
+  const more = pages.length > shown.length ? `, and ${pages.length - shown.length} more` : '';
+  return `More detail in ${path.join(HOME, 'projects', name)}/, read the page you need before searching elsewhere: ${shown.join(', ')}${more}`;
+}
+
 function memoryBlock(directory) {
   const parts = [read(path.join(HOME, 'MEMORY.md'), ROOT_MAX, 'memory')];
   let projectMemoryBody = '';
-  const name = path.basename(directory || '');
-  if (name && name !== '.' && name !== '..' && !name.startsWith('.')) {
+  const name = projectName(directory);
+  if (name) {
     projectMemoryBody = read(path.join(HOME, 'projects', name, 'MEMORY.md'), PROJECT_MAX, `${name} memory`);
-    if (projectMemoryBody) parts.push(`Project memory (${name}):\n${projectMemoryBody}`);
+    if (projectMemoryBody) parts.push(`Project memory (${name}):\n${projectMemoryBody}`, pageList(name));
   }
   const body = parts.filter(Boolean).join('\n\n');
   return { block: body ? `${HEADER}\n\n${body}` : '', projectMemoryBody };
@@ -346,8 +377,10 @@ export default {
     // OpenCode creates one plugin instance per project location, so the project
     // is known before a session exists. Worktrees share their canonical path.
     const location = ctx.location ?? {};
-    const directory =
-      location.project?.canonical || location.project?.directory || location.directory;
+    // Outside a repository OpenCode reports "/" as the project: use the folder.
+    const directory = [location.project?.canonical, location.project?.directory, location.directory].find(
+      (dir) => dir && dir !== '/',
+    );
     const skipAgents = skipAgentSet(
       options.skipAgents === undefined ? DEFAULT_SKIP_AGENTS : options.skipAgents,
     );

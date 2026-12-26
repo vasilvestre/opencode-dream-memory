@@ -75,6 +75,26 @@ assert.match(blocks[0].text, /\[a memory truncated: \d+ characters dropped/, 'an
 assert.ok(!blocks[0].text.includes('tail fact'), 'the tail is what gets dropped');
 assert.ok(blocks[0].text.length < 200 + 1000 + 3000 + 300, 'the whole block stays bounded');
 
+// Detail pages are named, never injected.
+fs.writeFileSync(project('a'), '# a\n\n- project a fact\n');
+fs.writeFileSync(path.join(home, 'projects', 'a', 'deploy.md'), 'page body\n');
+blocks = await inject('/work/a');
+assert.match(blocks[0].text, /projects\/a\/, read the page you need.*: deploy\.md/, 'the block names the pages');
+assert.ok(!blocks[0].text.includes('page body'), 'a page is not injected');
+
+// projects.json tells apart two folders with the same name.
+fs.mkdirSync(path.join(home, 'projects', 'a-2'));
+fs.writeFileSync(path.join(home, 'projects', 'a-2', 'MEMORY.md'), '- twin fact\n');
+fs.writeFileSync(path.join(home, 'projects.json'), JSON.stringify({ a: '/work/a', 'a-2': '/oss/a' }));
+assert.match((await inject('/work/a'))[0].text, /project a fact/);
+blocks = await inject('/oss/a');
+assert.match(blocks[0].text, /twin fact/);
+assert.ok(!blocks[0].text.includes('project a fact'), 'a twin folder does not read its neighbour');
+assert.ok(!(await inject('/other/a'))[0].text.includes('project a fact'), 'an unknown twin reads nothing');
+fs.writeFileSync(path.join(home, 'projects.json'), '{broken');
+assert.match((await inject('/work/a'))[0].text, /project a fact/, 'a broken map falls back to the base name');
+fs.rmSync(path.join(home, 'projects.json'));
+
 // Compaction gets the same memory as the agent loop, with the same budget.
 fs.writeFileSync(project('a'), '# a\n\n- project a fact\n');
 const context = await inject('/work/a', 'context');
@@ -210,21 +230,16 @@ assert.deepEqual(first.system, [], 'the cached child session stays skipped');
 
 // The dream job's own agents skip by default and the list can be overridden.
 assert.deepEqual(
-  await inject('/work/a', 'context', { event: { agent: 'dream-light' } }),
+  await inject('/work/a', 'context', { event: { agent: 'dream-notes' } }),
   [],
-  'the dream-light agent is skipped by default',
-);
-assert.deepEqual(
-  await inject('/work/a', 'context', { event: { agent: 'dream-deep' } }),
-  [],
-  'the dream-deep agent is skipped by default',
+  'the dream-notes agent is skipped by default',
 );
 assert.equal((await inject('/work/a', 'context', { event: { agent: 'build' } })).length, 1, 'other agents still receive memory');
 assert.equal(
   (
     await inject('/work/a', 'context', {
       options: { skipAgents: [] },
-      event: { agent: 'dream-light' },
+      event: { agent: 'dream-notes' },
     })
   ).length,
   1,

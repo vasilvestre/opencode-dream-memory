@@ -1,12 +1,12 @@
 #!/bin/sh
-# Install the dream job and its plugin: corpus builder, light/deep agents,
+# Install the dream job and its plugin: notes writer, its agent,
 # systemd units, memory home.
 #
 #   curl -fsSL https://raw.githubusercontent.com/vasilvestre/opencode-dream-memory/main/install.sh | sh
 #   sh install.sh            # same thing from a clone, timer disabled
 #   sh install.sh --enable   # install, then enable and start the nightly timer
 #
-# Never overwrites MEMORY.md, DREAMS.md or dream-projects: those hold your data
+# Never overwrites MEMORY.md or dream-projects: those hold your data
 # and your choices. Safe to re-run after a pull.
 set -eu
 
@@ -24,7 +24,7 @@ MODELS="$HOME/.config/opencode/dream-models"
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 command -v opencode >/dev/null || { echo "install: opencode is not on PATH" >&2; exit 1; }
-command -v jq >/dev/null || { echo "install: jq is not on PATH" >&2; exit 1; }
+command -v python3 >/dev/null || { echo "install: python3 is not on PATH" >&2; exit 1; }
 command -v sqlite3 >/dev/null || echo "install: sqlite3 is not on PATH, 'dream discover' will not run" >&2
 
 # A piped install has no dream/ next to the script, so fetch the archive.
@@ -45,14 +45,14 @@ if [ ! -d "$ROOT/dream" ]; then
 fi
 SRC=$ROOT/dream
 
-mkdir -p "$BIN" "$AGENTS" "$UNITS" "$PLUGINS" "$(dirname "$LIST")" "$HOME_DREAM/dreaming/light" "$HOME_DREAM/dreaming/deep" "$HOME_DREAM/.dreams/session-corpus" "$HOME_DREAM/projects"
+mkdir -p "$BIN" "$AGENTS" "$UNITS" "$PLUGINS" "$(dirname "$LIST")" "$HOME_DREAM/.dreams" "$HOME_DREAM/projects"
 
-for f in dream dream-corpus dream-status; do
+for f in dream dream-write dream-status; do
   install -m 755 "$SRC/$f" "$BIN/$f"
 done
-for f in dream-light.md dream-deep.md; do
-  install -m 644 "$SRC/agents/$f" "$AGENTS/$f"
-done
+install -m 644 "$SRC/agents/dream-notes.md" "$AGENTS/dream-notes.md"
+# Replaced by dream-write and dream-notes in 0.7.
+rm -f "$BIN/dream-corpus" "$AGENTS/dream-light.md" "$AGENTS/dream-deep.md"
 # One copy only: a second file with the same id makes OpenCode drop every plugin.
 # An existing symlink stays, so a developer keeps editing the file they cloned.
 [ -L "$PLUGINS/dream-memory.js" ] ||
@@ -70,44 +70,34 @@ Facts true in every project, one per line. Project facts live in
 `projects/<project>/MEMORY.md`.
 EOF
 
-[ -f "$HOME_DREAM/DREAMS.md" ] || cat > "$HOME_DREAM/DREAMS.md" <<'EOF'
-# Dream Diary
-
-One entry per night, newest first. Durable facts live in [MEMORY.md](MEMORY.md).
-
-<!-- opencode:dreaming:diary:start -->
-EOF
-
 [ -f "$HOME_DREAM/.gitignore" ] || printf '.dreams/\n' > "$HOME_DREAM/.gitignore"
 
 if [ ! -f "$LIST" ]; then
   cat > "$LIST" <<'EOF'
-# Projects the dream job consolidates, one absolute path per line.
-# A project opts in by having a MEMORY.md file at its root.
-# Add your projects below, for example /home/you/code/my-project
+# Projects the dream job follows: one path or glob per line, `*` crosses `/`.
+# A line starting with `!` excludes, and always wins. Sessions of a followed
+# project are sent to the model of dream-models. Examples:
+#   ~/code/my-project
+#   *
+#   !~/work/*
 EOF
 fi
 
 if [ ! -f "$MODELS" ]; then
   cat > "$MODELS" <<'EOF'
-# Model per dream stage: <stage> <model> [<model> ...]. The script tries them
-# left to right and keeps the first that runs.
-# The light pass reads raw session text; the deep pass reads staged candidates.
-# With no matching line, the script uses its own paid defaults.
-#
-# light opencode-go/deepseek-v4.1-flash
-# deep  opencode-go/deepseek-v4-pro
+# Models of the dream job, tried left to right. Uncomment to change the default.
+# notes opencode-go/deepseek-v4.1-flash opencode-go/deepseek-v4-pro
 EOF
 fi
 
 systemctl --user daemon-reload 2>/dev/null || true
 
 echo "installed:"
-echo "  $BIN/dream{,-corpus,-status}"
-echo "  $AGENTS/dream-{light,deep}.md"
+echo "  $BIN/dream{,-write,-status}"
+echo "  $AGENTS/dream-notes.md"
 echo "  $PLUGINS/dream-memory.js"
 echo "  $UNITS/dream.{service,timer}"
-echo "  $HOME_DREAM (MEMORY.md, projects/, dreaming/, DREAMS.md)"
+echo "  $HOME_DREAM (MEMORY.md, projects/)"
 
 if [ "$ENABLE" -eq 1 ]; then
   systemctl --user enable --now dream.timer

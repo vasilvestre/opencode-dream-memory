@@ -1,8 +1,8 @@
 #!/bin/sh
 # Nightly session-memory pass.
 #
-# Usage: dream          corpus, then the light and deep passes (two agent runs)
-#        dream corpus   corpus only, no model, no cost
+# Usage: dream          read new sessions, one model call per slice, write notes
+#        dream corpus   print what would be sent, no model, no write
 #        dream status   one screen of state, read-only
 #        dream discover git repos seen by opencode, missing from the list
 #        dream reset    delete memory, diary, staging and corpus (asks first)
@@ -13,7 +13,8 @@
 #
 # Everything is written under $DREAM_HOME (default ~/dreams), never in the
 # projects themselves: this is the agent's memory of the user, not project docs.
-# Shared facts land in MEMORY.md, project facts in projects/<name>/MEMORY.md.
+# Project facts land in projects/<name>/: MEMORY.md is injected, the other pages
+# are read on demand. A fact for every project waits in PROPOSED.md.
 set -eu
 
 # Resolve next to this script, so a custom BIN_DIR works without a PATH.
@@ -175,7 +176,7 @@ case "${1:-}" in
       echo "dream: disabled while experimental.home_memory is enabled in OpenCode" >&2
       exit 0
     fi
-    exec "$here/dream-corpus"
+    exec "$here/dream-write" --corpus
     ;;
   reset)
     # Only $DREAM_HOME, and only when it looks like a dream home: a mistyped
@@ -190,20 +191,13 @@ case "${1:-}" in
       read -r answer || answer=
       case $answer in y|Y|yes) ;; *) echo "dream: reset cancelled" >&2; exit 1 ;; esac
     fi
-    rm -rf "$root/MEMORY.md" "$root/DREAMS.md" "$root/dreaming" "$root/projects" "$root/.dreams"
-    mkdir -p "$root/dreaming/light" "$root/dreaming/deep" "$root/projects" "$root/.dreams/session-corpus"
+    rm -rf "$root/MEMORY.md" "$root/DREAMS.md" "$root/PROPOSED.md" "$root/projects.json" "$root/dreaming" "$root/projects" "$root/.dreams"
+    mkdir -p "$root/projects" "$root/.dreams"
     cat > "$root/MEMORY.md" <<'EOF'
 # Shared memory
 
 Facts true in every project, one per line. Project facts live in
 `projects/<project>/MEMORY.md`.
-EOF
-    cat > "$root/DREAMS.md" <<'EOF'
-# Dream Diary
-
-One entry per night, newest first. Durable facts live in [MEMORY.md](MEMORY.md).
-
-<!-- opencode:dreaming:diary:start -->
 EOF
     echo "dream: reset done, $root is empty" >&2
     exit 0
@@ -254,208 +248,6 @@ if home_memory_on; then
 fi
 
 list="${DREAM_PROJECTS:-$HOME/.config/opencode/dream-projects}"
-day=$(date +%F)
-# One run at a time: two overlapping passes interleave writes and commits, and
-# the 04:30 timer can fire while a manual run still spends its two models.
-mkdir -p "$root/.dreams"
-if command -v flock >/dev/null 2>&1; then
-  exec 9>"$root/.dreams/run.lock"
-  flock -n 9 || { echo "dream: another run is in progress" >&2; exit 0; }
-fi
 command -v opencode >/dev/null || { echo "dream: opencode not on PATH" >&2; exit 1; }
 [ -f "$list" ] && [ -r "$list" ] || { echo "dream: no project list at $list" >&2; exit 1; }
-
-corpus_bin="${DREAM_CORPUS_BIN:-$here/dream-corpus}"
-"$corpus_bin"
-
-corpus="$root/.dreams/session-corpus/$day.txt"
-[ -s "$corpus" ] || { echo "dream: empty corpus, nothing to do" >&2; exit 0; }
-
-mkdir -p "$root/dreaming/light" "$root/dreaming/deep"
-cd "$root"
-
-# One memory file per tracked project, so the deep pass only ever edits files
-# that exist. Named after the project directory, the same tag dream-corpus
-# writes into the corpus.
-tracked=
-while IFS= read -r project; do
-  case $project in ''|\#*) continue ;; esac
-  name=$(basename "$project")
-  case $name in ''|.|..) continue ;; esac
-  tracked="${tracked}${tracked:+, }$name"
-  memory="$root/projects/$name/MEMORY.md"
-  [ -f "$memory" ] && continue
-  mkdir -p "$(dirname "$memory")"
-  printf '# %s\n' "$name" > "$memory"
-done < "$list"
-
-# The deep pass may write only tracked project files: the plugin injects
-# projects/<name>/MEMORY.md for any directory of that name, so a line planted in
-# an untracked file outlives the run. Snapshot shared memory, the project files,
-# the diary and today's deep report, then, after the pass, restore all of them
-# unless every changed project file is tracked.
-backup=$(mktemp -d)
-keep_backup=0
-trap '[ "$keep_backup" = 1 ] || rm -rf "$backup"' EXIT
-mkdir -p "$root/projects" "$backup/projects"
-
-# Copy one file into the snapshot, or stop before spending a model call: a
-# partial snapshot restored later would overwrite the real file. An absent file
-# stays absent, so the restore removes one the pass creates.
-snapshot() {
-  [ -e "$root/$1" ] || return 0
-  mkdir -p "$(dirname "$backup/$1")"
-  cp "$root/$1" "$backup/$1" ||
-    { echo "dream: cannot snapshot $root/$1, stopping before the deep pass" >&2; exit 1; }
-}
-snapshot MEMORY.md
-snapshot DREAMS.md
-snapshot "dreaming/deep/$day.md"
-cp -R "$root/projects/." "$backup/projects/" ||
-  { echo "dream: cannot snapshot $root/projects, stopping before the deep pass" >&2; exit 1; }
-
-is_tracked() {
-  while IFS= read -r project; do
-    case $project in ''|\#*) continue ;; esac
-    [ "$(basename "$project")" = "$1" ] && return 0
-  done < "$list"
-  return 1
-}
-
-# Print the first changed or new project file whose name is not tracked, so the
-# caller can report it; exit 1 when every change stayed inside the tracked set.
-untracked_write() {
-  for memory in "$root"/projects/*/MEMORY.md; do
-    [ -f "$memory" ] || continue
-    name=$(basename "$(dirname "$memory")")
-    is_tracked "$name" && continue
-    before="$backup/projects/$name/MEMORY.md"
-    if [ -f "$before" ] && cmp -s "$before" "$memory"; then
-      continue
-    fi
-    printf 'projects/%s/MEMORY.md\n' "$name"
-    return 0
-  done
-  return 1
-}
-
-# Copy one snapshotted file back, or remove the one the pass created.
-restore_file() {
-  if [ -f "$backup/$1" ]; then
-    mkdir -p "$(dirname "$root/$1")"
-    cp "$backup/$1" "$root/$1" || return 1
-  else
-    rm -f "$root/$1"
-  fi
-}
-
-# Put shared memory, the project files, the diary and today's deep report back
-# exactly as before the pass. The project tree is copied beside the target and
-# swapped in: a failed copy leaves the old tree in place, and a failed swap puts
-# it back before returning. Return 1 on any failure: the caller then keeps
-# $backup and reports where it is.
-restore_memory() {
-  rm -rf "$root/projects.new" "$root/projects.old"
-  cp -R "$backup/projects" "$root/projects.new" || return 1
-  mv "$root/projects" "$root/projects.old" || return 1
-  if ! mv "$root/projects.new" "$root/projects"; then
-    mv "$root/projects.old" "$root/projects" || true
-    return 1
-  fi
-  rm -rf "$root/projects.old"
-  restore_file MEMORY.md || return 1
-  restore_file DREAMS.md || return 1
-  restore_file "dreaming/deep/$day.md" || return 1
-}
-
-# Per-stage model choice: "<stage> <model> [<model> ...]", first that works wins.
-# The light pass reads raw session text, so this is where a local or paid
-# provider matters. Missing file or missing stage falls back to the paid
-# defaults below. Never fall back to a free model: sending the corpus to a
-# provider that trains on its input is a downgrade nobody asked for.
-models="${DREAM_MODELS:-$HOME/.config/opencode/dream-models}"
-
-default_models() {
-  case $1 in
-    deep) echo "opencode-go/deepseek-v4-pro opencode-go/deepseek-v4.1-flash" ;;
-    *) echo "opencode-go/deepseek-v4.1-flash opencode-go/deepseek-v4-pro" ;;
-  esac
-}
-
-models_for() {
-  found=
-  if [ -r "$models" ]; then
-    found=$(awk -v stage="$1" '$1 == stage { sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+/, ""); print; exit }' "$models")
-  fi
-  printf '%s\n' "${found:-$(default_models "$1")}"
-}
-
-# --agent does not carry the model: a session keeps its own selected model, so
-# pass -m explicitly, and fall back down the stage's list. --archived keeps the
-# scripted pass out of the session lists.
-run_agent() {
-  agent=$1; prompt=$2; title=$3
-  for model in $(models_for "${agent#dream-}"); do
-    echo "dream: $agent on $model" >&2
-    if opencode run --agent "$agent" -m "$model" --title "$title" --archived "$prompt"; then
-      return 0
-    fi
-    echo "dream: $model unavailable, trying the next one" >&2
-  done
-  echo "dream: $agent failed on every model" >&2
-  return 1
-}
-
-echo "dream: light"
-run_agent dream-light \
-  "Stage today's candidates from .dreams/session-corpus/$day.txt." "light $day"
-
-# Preimage: a bad promotion then stays one `git checkout` away. Only when the
-# data directory is a repo; install.sh does not create one. The corpus is
-# excluded even when a .gitignore forgets it: session text must not enter git.
-if git -C "$root" rev-parse --git-dir >/dev/null 2>&1; then
-  git -C "$root" add -A -- . ':!.dreams' >/dev/null 2>&1 || true
-  if ! git -C "$root" diff --cached --quiet; then
-    git -C "$root" commit -qm "dream: before deep $day" ||
-      echo "dream: preimage commit failed, check the git identity in $root" >&2
-  fi
-fi
-
-echo "dream: deep"
-deep_ok=1
-run_agent dream-deep \
-  "Promote today's candidates and write the diary entry for $day. Tracked projects: ${tracked:-none}." "deep $day" || deep_ok=0
-
-# Restore memory, diary and report unless the pass stayed inside the tracked
-# set, whatever its exit code. A crash after an edit is undone the same way, and
-# a restore skips the cursor advance so the session is read again. The run then
-# fails, so a night that keeps reverting shows up as a failed unit.
-reverted=$(untracked_write || true)
-if [ "$deep_ok" = 0 ] || [ -n "$reverted" ]; then
-  if ! restore_memory; then
-    keep_backup=1
-    echo "dream: restore failed, the pre-pass copy stays in $backup" >&2
-    exit 1
-  fi
-  if [ -n "$reverted" ]; then
-    printf '\n- Reverted (not tracked, read again next run): %s\n' "$reverted" \
-      >> "$root/dreaming/deep/$day.md"
-  else
-    printf '\n- Reverted (deep pass failed, read again next run)\n' \
-      >> "$root/dreaming/deep/$day.md"
-  fi
-  exit 1
-else
-  # Advance each project's cursor only after both passes succeeded, so a failed
-  # run is retried on the same slice instead of losing it. A project without a
-  # git repo is skipped by dream-corpus, so it keeps a zero cursor and its full
-  # history is backfilled the first time it becomes a git repo.
-  now_ms=$(date +%s%3N)
-  mkdir -p "$root/.dreams/last-run"
-  while IFS= read -r project; do
-    case $project in ''|\#*) continue ;; esac
-    [ -d "$project/.git" ] || continue
-    name=$(basename "$project")
-    printf '%s\n' "$now_ms" > "$root/.dreams/last-run/$name"
-  done < "$list"
-fi
+exec "$here/dream-write"

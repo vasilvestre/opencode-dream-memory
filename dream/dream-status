@@ -4,7 +4,6 @@ set -eu
 
 root="${DREAM_HOME:-$HOME/dreams}"
 list="${DREAM_PROJECTS:-$HOME/.config/opencode/dream-projects}"
-day=$(date +%F)
 
 timer=$(systemctl --user is-active dream.timer 2>/dev/null || true)
 [ -n "$timer" ] || timer=inactive
@@ -12,30 +11,20 @@ next=$(systemctl --user list-timers dream.timer --no-legend 2>/dev/null | awk 'N
 echo "root:  $root"
 echo "timer: $timer${next:+ (next $next)}"
 
-corpus_dir="$root/.dreams/session-corpus"
-n_corpus=$(find "$corpus_dir" -name '*.txt' 2>/dev/null | wc -l)
-last_corpus=$(ls -1 "$corpus_dir" 2>/dev/null | tail -1 || true)
-last_lines=0
-[ -n "$last_corpus" ] && last_lines=$(wc -l < "$corpus_dir/$last_corpus")
-
-n_light=$(find "$root/dreaming/light" -name '*.md' 2>/dev/null | wc -l)
-n_deep=$(find "$root/dreaming/deep" -name '*.md' 2>/dev/null | wc -l)
-n_mem=$(grep -c '.' "$root/MEMORY.md" 2>/dev/null || true); [ -n "$n_mem" ] || n_mem=0
-mem_files=$(find "$root/projects" -name MEMORY.md 2>/dev/null | sort)
-n_proj=$(printf '%s\n' "$mem_files" | grep -c . 2>/dev/null || true); [ -n "$n_proj" ] || n_proj=0
-n_dreams=$(grep -c '^\*[A-Z]' "$root/DREAMS.md" 2>/dev/null || true); [ -n "$n_dreams" ] || n_dreams=0
-today=$([ -f "$root/dreaming/light/$day.md" ] && echo oui || echo non)
-
-echo "corpus: $n_corpus jour(s), dernier ${last_corpus:-aucun} ($last_lines lignes)"
-echo "light:  $n_light fichier(s), aujourd'hui: $today"
-echo "deep:   $n_deep fichier(s)"
-echo "MEMORY: $n_mem ligne(s) partagées, $n_proj projet(s)"
-mem_report() { [ -f "$1" ] || return 0; printf '  %6s  %s\n' "$(wc -m < "$1" | tr -d ' ')" "${1#"$root"/}"; }
-mem_report "$root/MEMORY.md"
-while IFS= read -r f; do mem_report "$f"; done <<EOF
-$mem_files
-EOF
-echo "DREAMS: $n_dreams entrée(s)"
+size() { wc -m < "$1" 2>/dev/null | tr -d ' ' || echo 0; }
+[ -f "$root/MEMORY.md" ] && echo "shared: $(size "$root/MEMORY.md") / 1000 characters"
+proposed=$(grep -c '^- ' "$root/PROPOSED.md" 2>/dev/null || true)
+echo "waiting for your approval in PROPOSED.md: ${proposed:-0}"
 echo
-echo "projets suivis:"
-sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "$list" 2>/dev/null | sed 's/^/  /' || echo "  (aucun)"
+echo "projects (summary / 3000 characters, pages, last run):"
+for memory in "$root"/projects/*/MEMORY.md; do
+  [ -f "$memory" ] || continue
+  dir=$(dirname "$memory"); name=$(basename "$dir")
+  pages=$(find "$dir" -name '*.md' ! -name MEMORY.md | wc -l | tr -d ' ')
+  last=$(cat "$root/.dreams/last-run/$name" 2>/dev/null || true)
+  case $last in ''|*[!0-9]*) last=never ;; *) last=$(date -d "@$((last / 1000))" '+%F %H:%M' 2>/dev/null || echo "$last") ;; esac
+  printf '  %5s  %2s  %-16s  %s\n' "$(size "$memory")" "$pages" "$last" "$name"
+done
+echo
+echo "followed (dream-projects):"
+sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "$list" 2>/dev/null | sed 's/^/  /' || echo "  (none)"

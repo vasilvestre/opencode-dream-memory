@@ -16,18 +16,10 @@ printf '%s\n' "$root/project" > "$root/projects"
 cat > "$root/bin/opencode" <<EOF
 #!/bin/sh
 printf '%s\n' "\$*" >> "$root/opencode-ran"
+echo '{"data":[]}'
 exit 0
 EOF
 chmod +x "$root/bin/opencode"
-
-# A fake corpus builder that leaves a mark if dream ever reaches it.
-cat > "$root/corpus-bin" <<EOF
-#!/bin/sh
-: > "$root/corpus-ran"
-mkdir -p "\$DREAM_HOME/.dreams/session-corpus"
-echo line > "\$DREAM_HOME/.dreams/session-corpus/\$(date +%F).txt"
-EOF
-chmod +x "$root/corpus-bin"
 
 # Run dream with a clean environment. The first argument is OPENCODE_FLAGS, so
 # the host's value cannot leak into a test.
@@ -36,7 +28,7 @@ run_dream() {
   shift
   OPENCODE_FLAGS="$flags" HOME="$root/home" XDG_CONFIG_HOME="$root/xdg" \
     PATH="$root/bin:$PATH" DREAM_HOME="$root/dream" \
-    DREAM_PROJECTS="$root/projects" DREAM_CORPUS_BIN="$root/corpus-bin" \
+    DREAM_PROJECTS="$root/projects" \
     "$repo/dream/dream" "$@"
 }
 
@@ -49,7 +41,6 @@ run_dream home_memory > "$root/out1" 2> "$root/err1" || status=$?
 grep -Fq 'disabled while experimental.home_memory' "$root/err1" ||
   fail "dream did not say it is disabled"
 [ ! -e "$root/dream" ] || fail "dream wrote under DREAM_HOME while disabled"
-[ ! -e "$root/corpus-ran" ] || fail "dream ran the corpus builder while disabled"
 [ ! -e "$root/opencode-ran" ] || fail "dream called opencode while disabled"
 
 status=0
@@ -58,7 +49,6 @@ run_dream home_memory corpus > "$root/out2" 2> "$root/err2" || status=$?
 grep -Fq 'disabled while experimental.home_memory' "$root/err2" ||
   fail "dream corpus did not say it is disabled"
 [ ! -e "$root/dream" ] || fail "dream corpus wrote under DREAM_HOME while disabled"
-[ ! -e "$root/corpus-ran" ] || fail "dream corpus ran the corpus builder while disabled"
 
 # Config on: a JSONC project-independent global config enables the same guard.
 mkdir -p "$root/xdg/opencode"
@@ -76,7 +66,6 @@ run_dream '' > "$root/out3" 2> "$root/err3" || status=$?
 grep -Fq 'disabled while experimental.home_memory' "$root/err3" ||
   fail "dream did not say it is disabled under a config flag"
 [ ! -e "$root/dream" ] || fail "dream wrote under DREAM_HOME under a config flag"
-[ ! -e "$root/corpus-ran" ] || fail "dream ran the corpus builder under a config flag"
 
 status=0
 run_dream '' corpus > "$root/out3b" 2> "$root/err3b" || status=$?
@@ -91,10 +80,7 @@ run_dream -home_memory > "$root/out4" 2> "$root/err4" || status=$?
 [ "$status" -eq 0 ] || fail "dream exited $status when -home_memory overrides the config"
 ! grep -Fq 'disabled while' "$root/err4" ||
   fail "a -home_memory flag did not override the config"
-[ -f "$root/corpus-ran" ] || fail "dream did not run when -home_memory overrides the config"
-[ -s "$root/opencode-ran" ] || fail "dream did not run its agents when -home_memory overrides the config"
-! grep -Fv -- '--archived' "$root/opencode-ran" | grep -Fq . ||
-  fail "dream called opencode without --archived"
+[ -s "$root/opencode-ran" ] || fail "dream did not reach opencode when -home_memory overrides the config"
 
 # status stays usable while home_memory is enabled.
 printf '# Shared\n' > "$root/dream/MEMORY.md"
