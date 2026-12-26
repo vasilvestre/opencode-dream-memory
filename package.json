@@ -27,7 +27,7 @@
   },
   "scripts": {
     "build": "cd dream && blood pkg fetch && blood build --release -o dream",
-    "test": "node scripts/check-plugin.mjs && npm run build && (cd dream && blood test) && node scripts/check-dream.mjs"
+    "test": "npm run build && node scripts/check-plugin.mjs && (cd dream && blood test) && node scripts/check-dream.mjs"
   },
   "files": [
     ".opencode/",
