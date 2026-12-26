@@ -228,6 +228,27 @@ await cachedHandlers.context(second);
 assert.equal(lookups, 1, 'the subagent lookup is cached per session');
 assert.deepEqual(first.system, [], 'the cached child session stays skipped');
 
+// A session keeps the block it started with, so its prompt cache survives a dream
+// run. A compaction rewrites the context anyway: the next request reads anew.
+fs.writeFileSync(project('a'), '# a\n\n- first fact\n');
+const frozenHandlers = {};
+await plugin.setup({
+  location: { directory: '/work/a', project: { canonical: '/work/a' } },
+  session: { hook: async (name, fn) => (frozenHandlers[name] = fn), get: async () => ({}) },
+});
+const ask = async (hook, sessionID) => {
+  const request = { system: [], sessionID };
+  await frozenHandlers[hook](request);
+  return request.system[0].text;
+};
+const started = await ask('context', 'long');
+fs.writeFileSync(project('a'), '# a\n\n- second fact\n');
+assert.equal(await ask('context', 'long'), started, 'a running session keeps its block');
+assert.match(await ask('context', 'new'), /second fact/, 'a new session reads the current notes');
+assert.equal(await ask('compaction', 'long'), started, 'the compaction request keeps its cache too');
+assert.match(await ask('context', 'long'), /second fact/, 'after a compaction the notes are read again');
+fs.writeFileSync(project('a'), '# a\n\n- project a fact\n');
+
 // The dream job's own agents skip by default and the list can be overridden.
 assert.deepEqual(
   await inject('/work/a', 'context', { event: { agent: 'dream-notes' } }),

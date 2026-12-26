@@ -4,8 +4,8 @@
 // prompt on every agent-loop LLM request, so it survives context compaction.
 // AGENTS.md does not: it is summarized away when a session gets long.
 //
-// Files are read on each request, never cached, so a nightly rewrite shows up in
-// the next turn. A missing or unreadable file contributes nothing: this hook
+// Files are read once per session and again after a compaction, so a rewrite never
+// changes a running session. A missing or unreadable file contributes nothing: this hook
 // runs on every request, and throwing here would break all of them.
 //
 // When OpenCode enables experimental.home_memory, the built-in memory workspace
@@ -385,6 +385,11 @@ export default {
     );
     const skipSubagents = options.skipSubagents !== false;
     const childCache = new Map();
+    // One block per session, read once and again after a compaction. A model call
+    // resends the whole conversation, so repeating the same block costs a cache
+    // read; changing it mid-session would throw away the cache of everything after.
+    // ponytail: never pruned, a few KB per session until the server restarts.
+    const frozen = new Map();
     const state = { disabled: undefined };
 
     // Say once which mode won, so the metrics log shows why memory is missing.
@@ -406,7 +411,12 @@ export default {
           note(false);
           if (event?.agent && skipAgents.has(event.agent)) return;
           if (skipSubagents && (await isSubagent(ctx, event, childCache))) return;
-          const { block, projectMemoryBody } = memoryBlock(directory);
+          const session = event?.sessionID;
+          const memory = frozen.get(session) ?? memoryBlock(directory);
+          // The compaction request still gets the old block; the next one reads anew.
+          if (name === 'compaction') frozen.delete(session);
+          else if (session) frozen.set(session, memory);
+          const { block, projectMemoryBody } = memory;
           // Both events carry a system array of text parts. Compaction reads the
           // same memory the agent loop does, so the summary keeps it. We append
           // and never set event.result: the model still writes the summary.

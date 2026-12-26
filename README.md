@@ -137,7 +137,7 @@ sent before any model is called.
 
 ## What the plugin injects
 
-Two files, read fresh on every request:
+Two files, read once per session and again after a compaction:
 
 | File | Content | Cut at |
 |---|---|---|
@@ -271,8 +271,10 @@ and that flag beats the agent's pinned model. Override the file path with
   seen for the first time starts 24 hours back; `DREAM_SINCE_HOURS=96 dream`
   widens that to 96 hours.
 - Pages are never shortened by the job. Tidy them by hand when they get long.
-- The files are read on each request, never cached, so a nightly rewrite shows
-  up in the next turn at the cost of two small reads.
+- A running session keeps the notes it started with. New notes show up in the
+  next session, or after a compaction. The block is still part of every request,
+  because a model call resends the whole context; keeping it identical is what
+  keeps the prompt cache valid. A server restart reads the files again.
 
 ## Commands
 

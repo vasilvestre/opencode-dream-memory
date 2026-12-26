@@ -38,6 +38,9 @@ writes what the plugin reads.
   never runs `dream`, `dream corpus` or `dream reset`, and it never switches the
   session agent or model. The command registers only when `ctx.command.transform`
   exists, and a failure there must not cost the memory hooks.
+- **A session keeps one block.** The context hook runs on every request but the
+  text must not change between two compactions: a changed system block throws away
+  the prompt cache of the whole conversation behind it.
 - **The hook must fail silent.** It runs on every request; an exception there
   breaks every request. Missing, empty or unreadable file means inject nothing.
 - **The plugin and the job stay off under `experimental.home_memory`.** The
