@@ -128,6 +128,26 @@ else { fs.appendFileSync(T + '/sent', a.join(' ') + '\\n'); console.log(fs.readF
   assert.ok(get('dreams/projects/app-2/MEMORY.md').includes('twin fact') && !get(memory).includes('twin fact'));
   assert.deepEqual(JSON.parse(get('dreams/projects.json')), { app, 'app-2': twin });
 
+  // A moved folder keeps its notes. Another repository, or a copy next to the original, does not.
+  const moving = repo('perso/shop');
+  const from = (dir, projectID) => { session(dir, 'hi', undefined, { projectID }); return run([], reply(['- 2026-02-02: shop fact'])); };
+  assert.equal(from(moving, 'r1').status, 0);
+  assert.equal(from(repo('copy/shop'), 'r1').status, 0);
+  fs.mkdirSync(`${T}/new`);
+  fs.renameSync(moving, `${T}/new/shop`);
+  assert.equal(from(repo('other/shop'), 'r2').status, 0);
+  assert.equal(from(`${T}/new/shop`, 'r1').status, 0);
+  const { shop, 'shop-2': copy, 'shop-3': other, ...rest } = JSON.parse(get('dreams/projects.json'));
+  assert.deepEqual([shop, copy, other], [`${T}/new/shop`, `${T}/copy/shop`, `${T}/other/shop`]);
+  assert.ok(!('shop-4' in rest), 'an old session brought the old place back');
+  // Moved before dream ever saw it: the old sessions join the new place at once.
+  const late = repo('perso/late');
+  session(late, 'before', undefined, { projectID: 'r3' });
+  fs.renameSync(late, `${T}/new/late`);
+  assert.equal(from(`${T}/new/late`, 'r3').status, 0);
+  assert.ok(get('sent').includes('before'));
+  assert.deepEqual(Object.keys(JSON.parse(get('dreams/projects.json'))).filter((n) => n.startsWith('late')), ['late']);
+
   // Too long: the last lines move to the archive, none disappears.
   const long = Array.from({ length: 30 }, (_, i) => `- 2026-02-03: ${i} ${'é'.repeat(90)}`);
   session(twin, 'more');

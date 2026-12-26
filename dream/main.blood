@@ -13,7 +13,7 @@ const PAGES_MAX: u64 = 20000   // existing pages shown to the model
 const HOUR: i64 = 3600000
 const CATCH_UP: i64 = 14 * 24 * 3600000
 
-struct Work { name: str, path: str, since: i64, texts: Vec<str>, broken: bool }
+struct Work { name: str, path: str, repo: str, since: i64, texts: Vec<str>, broken: bool }
 
 /// Top-level sessions updated after `since`, newest first.
 fn sessions(since: i64) -> Vec<std.json.Value> needs { Os } fails { Oops } {
@@ -124,17 +124,21 @@ fn Place.gather(p: Place, now: i64, mut names: Map<str, str>, c: Cleaner) -> Vec
     let start = std.num.max(p.mark("scanned")? ?? oldest, oldest)
     let work: Vec<Work> = []
     let roots: Map<str, str> = Map.new()
+    let repos: Map<str, str> = Map.new() // project name to OpenCode's id of its repository
+    for name in names.keys_view() { repos.insert(name.clone(), read("${p.root}/.dreams/repo/$name")?.trim().clone()) }
     for s in sessions(std.num.min(start, first))? {
         let dir = text_at(s, ["location", "directory"])
         if dir.is_empty() || rules.drops(dir) { continue }
         if !roots.contains(dir) { roots.insert(dir.clone(), project_of(dir)) }
         let path = roots.lookup(dir) ?? dir
         if !p.follows(rules, path) { continue }
-        let name = name_for(path, mut names)
+        let repo = text_at(s, ["projectID"])
+        let name = name_after_move(path, repo, mut names, repos)
+        if !repo.is_empty() { repos.insert(name.clone(), repo.clone()) }
         let known = work.find_index({ w => w.name == name })
         if known.is_none() {
             let since = match p.mark("last-run/$name")? { .Some(seen) => std.num.max(seen, oldest), .None => first }
-            work.push(Work { name: name.clone(), path, since, texts: [], broken: false })
+            work.push(Work { name: name.clone(), path, repo, since, texts: [], broken: false })
         }
         let i = known ?? work.len() - 1
         if number_at(s, ["time", "updated"]) <= work[i].since { continue }
@@ -178,7 +182,11 @@ fn Place.write_all(p: Place) -> u8 needs { Os } fails { Oops } {
         // A project that fails tonight resumes from here.
         if p.mark("last-run/${w.name}")?.is_none() { p.set_mark("last-run/${w.name}", w.since)? }
     }
-    if any { p.commit("dream: before ${p.today}"); p.save_names(names)? } else { say("nothing new") }
+    if any {
+        p.commit("dream: before ${p.today}")
+        p.save_names(names)?
+        for w in work { if !w.repo.is_empty() { write("${p.root}/.dreams/repo/${w.name}", "${w.repo}\n")? } }
+    } else { say("nothing new") }
     for w in work {
         if w.texts.is_empty() { continue }
         let parts = lots(w.texts)
