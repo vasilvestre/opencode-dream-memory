@@ -1,3 +1,6 @@
 node_modules/
 .codegraph
 .omo/
+dream/dream
+dream/.blood/
+.check-dream-*/

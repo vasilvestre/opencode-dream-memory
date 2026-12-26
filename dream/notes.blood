@@ -1,0 +1,131 @@
+namespace dream
+
+// A project's notes, and what a model's answer may do to them.
+
+const SUMMARY_MAX: u64 = 2800 // bytes; the plugin cuts a project file at 3 000 characters
+
+struct Page { name: str, text: str }
+
+/// `summary` is MEMORY.md, one note per line; `pages` are the other files.
+struct Notes { summary: Vec<str>, pages: Vec<Page> }
+
+struct Answer { summary: Vec<str>, pages: Vec<Page>, user: Vec<str> }
+
+fn bullets(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in text.lines() { if l.starts_with("- ") { out.push(std.text.trim_end(l)) } }
+    out
+}
+
+fn page_name(title: str) -> str {
+    let base = std.text.strip_suffix(title.trim(), ".md") ?? title.trim()
+    let out = ""
+    for i in 0..base.len() {
+        let b = base.byte(i)
+        let c = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) { std.text.push_byte(mut out, c) }
+        else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+    }
+    std.text.strip_suffix(out, "-") ?? out
+}
+
+fn page_at(pages: Vec<Page>, name: str) -> Option<u64> { pages.find_index({ p => p.name == name }) }
+
+fn add_to(mut pages: Vec<Page>, name: str, text: str) {
+    if page_at(pages, name) is .Some(i) { pages[i].text.push(text) } else { pages.push(Page { name: name.clone(), text: text.clone() }) }
+}
+
+/// The three sections of a complete answer. Anything else is refused whole.
+fn parse(text: str) -> Answer fails { Oops } {
+    let out = Answer { summary: [], pages: [], user: [] }
+    let section = "" // "" before the start, then S, U or P
+    let page = ""
+    let body = ""
+    let ended = false
+    for l in text.lines() {
+        if l.starts_with("=== ") {
+            let title = l[4..l.len()].trim()
+            if section == "P" { add_to(mut out.pages, page, "${body.trim()}\n"); body = "" }
+            if section.is_empty() { if title == "SUMMARY" { section = "S" }; continue }
+            if title == "END" { ended = true; break }
+            if title == "USER" { section = "U" }
+            else if title.starts_with("PAGE ") {
+                section = "P"
+                page = page_name(title[5..title.len()])
+                if page.is_empty() || page == "memory" || page == "archive" { fail Oops { why: "bad page name '$title'" } }
+            } else { fail Oops { why: "unknown section '$title'" } }
+            continue
+        }
+        if section == "P" { body.push(l); body.push("\n") }
+        else if section == "U" { if l.starts_with("- ") { out.user.push(std.text.trim_end(l)) } }
+        else if section == "S" && !l.trim().is_empty() {
+            if !l.starts_with("- ") { fail Oops { why: "the summary holds something else than notes" } }
+            let line = std.text.trim_end(l)
+            if !out.summary.contains(line) { out.summary.push(line) }
+        }
+    }
+    if !ended { fail Oops { why: "incomplete answer" } }
+    if out.summary.is_empty() { fail Oops { why: "empty summary" } }
+    out
+}
+
+fn size(lines: Vec<str>) -> u64 {
+    let n: u64 = 0
+    for l in lines { n = n + l.len() + 1 }
+    n
+}
+
+/// Applies an answer. A line that leaves the summary goes to `archive`, a page only grows.
+fn Notes.merge(old: Notes, a: Answer, today: str) -> Notes fails { Oops } {
+    let summary = a.summary.clone()
+    let gone: Vec<str> = []
+    for l in old.summary { if !summary.contains(l) { gone.push(l.clone()) } }
+    // A night can retire a few lines. Losing a third at once is a torn answer.
+    if gone.len() > std.num.max(3u64, old.summary.len() / 3) {
+        fail Oops { why: "${gone.len()} of ${old.summary.len()} notes would leave the summary" }
+    }
+    while size(summary) > SUMMARY_MAX && summary.len() > 1 { gone.push(summary.pop() ?? "") }
+    let added = a.pages.clone()
+    if !gone.is_empty() { add_to(mut added, "archive", "${std.text.join(gone, "\n")}\n") }
+    let pages = old.pages.clone()
+    for p in added {
+        let i = page_at(pages, p.name)
+        let known: Set<str> = Set.new()
+        if i is .Some(k) { for l in pages[k].text.lines() { let _ = known.insert(l.trim()) } }
+        let fresh = ""
+        for l in p.text.lines() {
+            let t = l.trim()
+            if t.is_empty() || !known.contains(t) { fresh.push(l); fresh.push("\n") }
+        }
+        if fresh.trim().is_empty() { continue }
+        if i.is_none() { pages.push(Page { name: p.name.clone(), text: "# ${p.name}\n" }) }
+        add_to(mut pages, p.name, "\n## Noted $today\n${fresh.trim()}\n")
+    }
+    Notes { summary, pages }
+}
+
+test "a page name is a plain file name" {
+    assert page_name(" Deploy Steps.md") == "deploy-steps"
+    assert page_name("../../x/MEMORY") == "x-memory"
+    assert page_name("..") == ""
+}
+
+test "an answer is taken whole or refused" {
+    let a = parse("noise\n=== SUMMARY\n- a\n- a\n- b \n=== PAGE One\nx\n=== PAGE one\ny\n=== USER\n- u\n=== END\nnoise")?
+    assert a.summary == ["- a", "- b"]
+    assert a.pages.len() == 1
+    assert a.pages[0].text == "x\ny\n"
+    assert a.user == ["- u"]
+    for bad in ["", "=== SUMMARY\n- a", "=== SUMMARY\n=== END", "=== SUMMARY\n- a\ntorn\n=== END", "=== SUMMARY\n- a\n=== PAGE archive\nx\n=== END", "=== SUMMARY\n- a\n=== OTHER\n=== END"] {
+        let r = try parse(bad)
+        assert r.is_err()
+    }
+}
+
+test "no line is lost" {
+    let old = Notes { summary: ["- a", "- b"], pages: [Page { name: "p", text: "# p\nold\n" }] }
+    let new = old.merge(parse("=== SUMMARY\n- b\n- c\n=== PAGE p\nold\nnew\n=== END")?, "2026-01-02")?
+    assert new.summary == ["- b", "- c"]
+    assert new.pages[0].text == "# p\nold\n\n## Noted 2026-01-02\nnew\n"
+    assert new.pages[1].text == "# archive\n\n## Noted 2026-01-02\n- a\n"
+}

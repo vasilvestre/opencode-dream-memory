@@ -4,8 +4,8 @@
 // prompt on every agent-loop LLM request, so it survives context compaction.
 // AGENTS.md does not: it is summarized away when a session gets long.
 //
-// Files are read on each request, never cached, so a nightly rewrite shows up in
-// the next turn. A missing or unreadable file contributes nothing: this hook
+// Files are read once per session and again after a compaction, so a rewrite never
+// changes a running session. A missing or unreadable file contributes nothing: this hook
 // runs on every request, and throwing here would break all of them.
 //
 // When OpenCode enables experimental.home_memory, the built-in memory workspace
@@ -20,10 +20,12 @@
 //
 // Layout under $DREAM_HOME (default ~/dreams):
 //   MEMORY.md                facts true in every project
-//   projects/<name>/MEMORY.md facts about one project
+//   projects/<name>/MEMORY.md summary of one project, injected
+//   projects/<name>/*.md      detail, only listed: the agent reads them on demand
+//   projects.json             <name> -> project directory, written by dream
 //
-// <name> is the base name of the project directory, the same tag dream-corpus
-// writes into the corpus and dream-deep uses as a file name.
+// <name> is the base name of the project directory, unless projects.json gives
+// that name to another directory: two folders called the same share nothing.
 
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
@@ -37,16 +39,17 @@ const HOME = process.env.DREAM_HOME || path.join(os.homedir(), 'dreams');
 // The status script ships in this package under dream/. install.sh also copies
 // it to PATH, which is the only copy left when the plugin file itself was
 // copied into ~/.config/opencode/plugins instead of loaded from the package.
-const STATUS_SCRIPT = fileURLToPath(new URL('../../dream/dream-status', import.meta.url));
+// The binary built next to this file in a clone, else the installed one.
+const DREAM_BIN = fileURLToPath(new URL('../../dream/dream', import.meta.url));
 const DREAM_PROMPT =
   'Here is the current state of the dream job. Summarize it in three lines, and\n' +
   'name the one thing that looks wrong or missing. Do not run anything.';
 
-// Cut points, not writer budgets: dream-deep is told to stay below them (see
-// dream/agents/dream-deep.md). Shared memory is injected into every session,
+// Cut points, not writer budgets: dream stays below them. Shared memory is injected into every session,
 // so its share is the smaller one.
 const ROOT_MAX = 1000;
 const PROJECT_MAX = 3000;
+const PAGES_LISTED = 25;
 
 const HEADER =
   'Cross-session memory, written by a nightly pass from earlier sessions and possibly stale. ' +
@@ -56,7 +59,7 @@ const CONFIG_NAMES = ['opencode.jsonc', 'opencode.json'];
 
 // The dream job's own agents. Injecting the memory they are writing would feed
 // the pass its own output, so they skip by default. `skipAgents: []` clears it.
-const DEFAULT_SKIP_AGENTS = ['dream-light', 'dream-deep'];
+const DEFAULT_SKIP_AGENTS = ['dream-notes'];
 
 // Drop comments and trailing commas so JSONC parses as JSON. Strings are left
 // alone: a // inside a URL is not a comment.
@@ -291,26 +294,53 @@ function read(file, max, label) {
   );
 }
 
+function projectName(directory) {
+  const name = path.basename(directory || '');
+  let owners = {};
+  try {
+    owners = JSON.parse(fs.readFileSync(path.join(HOME, 'projects.json'), 'utf8')) ?? {};
+  } catch {
+    // No map yet, or a broken one: the base name alone decides.
+  }
+  const own = Object.keys(owners).find((key) => owners[key] === directory);
+  if (own) return own;
+  if (!name || name.startsWith('.') || Object.hasOwn(owners, name)) return '';
+  return name;
+}
+
+// The names of the detail pages, so the agent knows they exist.
+function pageList(name) {
+  let files;
+  try {
+    files = fs.readdirSync(path.join(HOME, 'projects', name));
+  } catch {
+    return '';
+  }
+  const pages = files.filter((file) => file.endsWith('.md') && file !== 'MEMORY.md').sort();
+  if (!pages.length) return '';
+  const shown = pages.slice(0, PAGES_LISTED);
+  const more = pages.length > shown.length ? `, and ${pages.length - shown.length} more` : '';
+  return `More detail in ${path.join(HOME, 'projects', name)}/, read the page you need before searching elsewhere: ${shown.join(', ')}${more}`;
+}
+
 function memoryBlock(directory) {
   const parts = [read(path.join(HOME, 'MEMORY.md'), ROOT_MAX, 'memory')];
   let projectMemoryBody = '';
-  const name = path.basename(directory || '');
-  if (name && name !== '.' && name !== '..' && !name.startsWith('.')) {
+  const name = projectName(directory);
+  if (name) {
     projectMemoryBody = read(path.join(HOME, 'projects', name, 'MEMORY.md'), PROJECT_MAX, `${name} memory`);
-    if (projectMemoryBody) parts.push(`Project memory (${name}):\n${projectMemoryBody}`);
+    if (projectMemoryBody) parts.push(`Project memory (${name}):\n${projectMemoryBody}`, pageList(name));
   }
   const body = parts.filter(Boolean).join('\n\n');
   return { block: body ? `${HEADER}\n\n${body}` : '', projectMemoryBody };
 }
 
 function statusOutput() {
-  const inPackage = fs.existsSync(STATUS_SCRIPT);
-  const file = inPackage ? 'sh' : 'dream-status';
-  const args = inPackage ? [STATUS_SCRIPT] : [];
+  const file = fs.existsSync(DREAM_BIN) ? DREAM_BIN : 'dream';
   return new Promise((resolve, reject) => {
-    execFile(file, args, { timeout: 15000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
+    execFile(file, ['status'], { timeout: 15000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
       if (error) {
-        reject(new Error(`dream-status failed: ${String(stderr || error.message).trim()}`));
+        reject(new Error(`dream status failed: ${String(stderr || error.message).trim()}`));
         return;
       }
       resolve(stdout.trim());
@@ -346,13 +376,20 @@ export default {
     // OpenCode creates one plugin instance per project location, so the project
     // is known before a session exists. Worktrees share their canonical path.
     const location = ctx.location ?? {};
-    const directory =
-      location.project?.canonical || location.project?.directory || location.directory;
+    // Outside a repository OpenCode reports "/" as the project: use the folder.
+    const directory = [location.project?.canonical, location.project?.directory, location.directory].find(
+      (dir) => dir && dir !== '/',
+    );
     const skipAgents = skipAgentSet(
       options.skipAgents === undefined ? DEFAULT_SKIP_AGENTS : options.skipAgents,
     );
     const skipSubagents = options.skipSubagents !== false;
     const childCache = new Map();
+    // One block per session, read once and again after a compaction. A model call
+    // resends the whole conversation, so repeating the same block costs a cache
+    // read; changing it mid-session would throw away the cache of everything after.
+    // ponytail: never pruned, a few KB per session until the server restarts.
+    const frozen = new Map();
     const state = { disabled: undefined };
 
     // Say once which mode won, so the metrics log shows why memory is missing.
@@ -374,7 +411,12 @@ export default {
           note(false);
           if (event?.agent && skipAgents.has(event.agent)) return;
           if (skipSubagents && (await isSubagent(ctx, event, childCache))) return;
-          const { block, projectMemoryBody } = memoryBlock(directory);
+          const session = event?.sessionID;
+          const memory = frozen.get(session) ?? memoryBlock(directory);
+          // The compaction request still gets the old block; the next one reads anew.
+          if (name === 'compaction') frozen.delete(session);
+          else if (session) frozen.set(session, memory);
+          const { block, projectMemoryBody } = memory;
           // Both events carry a system array of text parts. Compaction reads the
           // same memory the agent loop does, so the summary keeps it. We append
           // and never set event.result: the model still writes the summary.

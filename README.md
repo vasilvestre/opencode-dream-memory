@@ -19,8 +19,9 @@ memory it just read.
 
 ## Install
 
-Requirements: `opencode` and `jq` on `PATH`, `curl` or `wget` to download, and
-systemd for the timer. `dream discover` also needs the `sqlite3` command.
+Requirements: `opencode` and [`blood`](https://github.com/anomalyco/blood)
+(it compiles `dream` during the install) on `PATH`, `curl` or `wget` to download, and
+systemd for the timer.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/vasilvestre/opencode-dream-memory/main/install.sh | sh
@@ -28,7 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/vasilvestre/opencode-dream-memory/m
 
 One command installs both pieces. The plugin lands in
 `~/.config/opencode/plugins`, the job in `$BIN_DIR` (default `~/.local/bin`)
-next to its two agents and two systemd user units. Then restart the service to
+next to its agent and two systemd user units. Then restart the service to
 load the plugin:
 
 ```bash
@@ -40,8 +41,8 @@ OpenCode warns that a configured plugin path must be a directory, and a path
 entry placed next to a discovered copy loads the plugin twice. Two instances
 with the same id make OpenCode drop every plugin.
 
-The installer leaves the nightly timer disabled on purpose. `dream` spends two
-agent runs per invocation, and a one-line install cannot ask a question, so a
+The installer leaves the nightly timer disabled on purpose. `dream` spends
+at least one model call per project with new sessions, and a one-line install cannot ask a question, so a
 job that spends money must not start by itself. Enable it once a manual run
 looks right, with `-s --` passing the flag to the script:
 
@@ -50,18 +51,14 @@ curl -fsSL https://raw.githubusercontent.com/vasilvestre/opencode-dream-memory/m
 ```
 
 The installer also creates `~/dreams` with `MEMORY.md`, an empty `projects/`
-tree, `DREAMS.md`, an empty project list and a commented `dream-models` file. It
+tree, an empty project list and a commented `dream-models` file. It
 rewrites the unit's `ExecStart` to the chosen `BIN_DIR`, and it never overwrites
-`MEMORY.md`, `DREAMS.md`, `dream-projects`, `dream-models` or a project memory
-file. An existing symlink at
+`MEMORY.md`, `dream-projects`, `dream-models` or a project memory file. An existing symlink at
 `~/.config/opencode/plugins/dream-memory.js` stays as it is, so a clone that
 symlinks its own copy keeps working.
 
-The deep pass leaves an audit trail: `dreaming/deep/<date>.md` lists each
-promoted fact with the light-report line that supports it, so a fact stays
-checkable after the corpus is gone. A reverted pass puts the report and the
-diary entry back as they were and adds one `Reverted` line, so the audit trail
-only describes facts that are still in memory.
+When `~/dreams` is a git repository, every run commits before it starts and
+after each project, so `git -C ~/dreams log -p` shows what a run changed.
 
 If `opencode` is not on the systemd default `PATH`, write its directory to
 `~/.config/dream.env`, which the unit reads when present:
@@ -97,34 +94,62 @@ ln -sf "$PWD/.opencode/plugins/dream-memory.js" ~/.config/opencode/plugins/dream
 
 ```
 ~/dreams/
-  MEMORY.md                        shared facts, injected in every session
-  projects/homelab/MEMORY.md       one project's facts, injected there only
-  projects/<name>/MEMORY.md
-  DREAMS.md                        the diary
-  dreaming/{light,deep}/<date>.md  staging and audit reports
-  .dreams/                         corpus and cursor, gitignored
+  MEMORY.md                      facts for every project, injected everywhere
+  PROPOSED.md                    facts waiting for you to move them there
+  projects.json                  which directory each project name belongs to
+  projects/homelab/MEMORY.md     summary of one project, injected there only
+  projects/homelab/<topic>.md    detail, read by the agent when it needs it
+  projects/homelab/archive.md    lines that left the summary
+  .dreams/                       cursors and lock, gitignored
 ```
 
-Only `.dreams/` is gitignored. `MEMORY.md`, `projects/` and `dreaming/` stay
-tracked, so a `$DREAM_HOME` git repo keeps a history of every promotion.
+## How a run works
+
+For each followed project with new sessions, `dream` sends the model the current
+notes and the new conversations, in slices of 25 000 characters, one call at a
+time. The model has no tools: it only answers with text. `dream` checks that
+answer and writes the files itself:
+
+- a line that leaves the summary moves to `archive.md`, it is never deleted;
+- a page only grows;
+- an incomplete answer, or one that drops more than a third of the summary, is
+  refused: nothing is written and the next run reads the same sessions again;
+- the summary stays under 2 800 characters, the overflow goes to `archive.md`;
+- a preference that looks true everywhere waits in `PROPOSED.md`. Only you write
+  the shared `MEMORY.md`.
+
+A refused or failed project makes the run exit non-zero, so the timer reports
+it. The other projects are still written.
+
+### Which projects
+
+`~/.config/opencode/dream-projects` holds one path or glob per line. `*` also
+crosses `/`. A line starting with `!` excludes, and an exclusion always wins:
+
+```
+*
+!~/work/*
+```
+
+A glob never reaches `/tmp`, `~/.cache`, `~/.local` or `~/dreams`. A worktree
+counts as its main repository. Run `dream corpus` to see exactly what would be
+sent before any model is called.
 
 ## What the plugin injects
 
-Two files, read fresh on every request:
+Two files, read once per session and again after a compaction:
 
 | File | Content | Cut at |
 |---|---|---|
 | `~/dreams/MEMORY.md` | facts true in every project | 1 000 characters |
 | `~/dreams/projects/<name>/MEMORY.md` | facts about the current project | 3 000 characters |
 
+The block also lists the names of the project's other pages, so the agent knows
+what it can read. Their content is not injected.
+
 `<name>` is the base name of the project directory: `~/homelab` reads
-`projects/homelab/MEMORY.md`. The corpus uses the same tag, so a candidate
-lands there by default; the deep pass may move a fact to the file of another
-project it is about, but only when that project is already tracked (listed in
-`dream-projects`). `dream` restores shared memory, the diary entry, the deep
-report and every project file from before the run as soon as the deep pass
-writes outside that list, whatever the pass exit code. The run then exits
-non-zero, so the timer reports the night as failed.
+`projects/homelab/MEMORY.md`. A second folder with the same base name gets
+`<name>-2`, recorded in `projects.json`, so two projects never share notes.
 OpenCode creates one plugin instance per project location, so the hook knows
 which project it serves; a worktree uses the name of its main repository.
 
@@ -165,9 +190,8 @@ model calls.
 
 Child and subagent sessions are skipped by default. They return tool notes,
 review findings or search results, not user-facing prose, so the memory copy is
-wasted tokens. The dream job's own agents (`dream-light` and `dream-deep`) are
-skipped too: they write the memory, and reading it back would feed the pass its
-own output.
+wasted tokens. The dream job's own agent (`dream-notes`) is
+skipped too: it already receives the notes it works on.
 
 Two plugin options change this. Set them in the object form in
 `opencode.jsonc`:
@@ -179,7 +203,7 @@ Two plugin options change this. Set them in the object form in
       "package": "@vasilvestre/opencode-dream-memory",
       "options": {
         "skipSubagents": false,
-        "skipAgents": ["dream-light", "dream-deep", "my-agent"]
+        "skipAgents": ["dream-notes", "my-agent"]
       }
     }
   ]
@@ -189,7 +213,7 @@ Two plugin options change this. Set them in the object form in
 - `skipSubagents` defaults to `true`. Set it to `false` to inject into child
   sessions.
 - `skipAgents` accepts a name or an array of names. It defaults to
-  `["dream-light", "dream-deep"]`. Set `skipAgents: []` to clear it.
+  `["dream-notes"]`. Set `skipAgents: []` to clear it.
 
 A child session has a `parentID` without `fork`, or a metadata field named
 `parentSessionID`. A missing or failing session lookup fails open: the plugin
@@ -197,15 +221,14 @@ injects rather than drop memory. The lookup is cached once per session.
 
 ## Privacy
 
-The corpus is built from your real sessions. Each message contributes up to 400
-characters, and the whole corpus is sent to whichever model `dream` runs.
+The model receives your real sessions: up to 4 000 characters per message and
+40 000 per session, sent to whichever model `dream` runs.
 
-- Inspect `~/dreams/.dreams/session-corpus/<date>.txt` before enabling the
-  timer, and again after any session where you pasted something sensitive.
-- The corpus skips the dream's own sessions, so the job cannot feed on its own
-  output. It also redacts labelled secrets (`API_KEY=`, `token:`, `password=`,
-  `secret=`, `bearer ...`). A bare key with no label still gets through, so this
-  is a net, not a guarantee.
+- Read the output of `dream corpus` before enabling the timer, and again after
+  any session where you pasted something sensitive.
+- The dream's own sessions are skipped. Labelled secrets, known key prefixes and
+  long random-looking strings are redacted, in what is sent and in the answer.
+  This is a net, not a guarantee.
 - `opencode session export --sanitize` is not an option: it replaces every
   message with `[redacted:text:...]`, which makes the corpus useless.
 - For a private setup, set a local model in `~/.config/opencode/dream-models`
@@ -213,26 +236,20 @@ characters, and the whole corpus is sent to whichever model `dream` runs.
 - The dream job is instructed never to write secrets into a memory file, and the
   plugin injects those files into every request. A secret that reaches one is
   re-sent on every turn.
-- Before the deep pass, `dream` commits `$DREAM_HOME` when it is a git repo, so
-  a bad rewrite is one `git revert` away. The corpus is excluded from that
-  commit even when your `.gitignore` forgets it.
 
-### Which model runs each stage
+### Which model
 
-`dream` reads `~/.config/opencode/dream-models`, one line per stage. The first
-word is the stage, the rest is a list of models:
+`dream` reads the `notes` line of `~/.config/opencode/dream-models`, tried left
+to right:
 
 ```
-light opencode-go/deepseek-v4.1-flash
-deep  opencode-go/deepseek-v4-pro
+notes opencode-go/deepseek-v4.1-flash opencode-go/deepseek-v4-pro
 ```
 
-The script tries the models left to right and keeps the first that runs, so a
-fallback after the first choice is fine. A stage with no line uses the script's
-own defaults: `deepseek-v4.1-flash` for `light`, which reads the raw session
-text, and `deepseek-v4-pro` for `deep`, which only sees staged candidates. Both
-are paid models on purpose. A free model may train on its input, and a nightly
-job that silently falls back to one sends your session text there.
+A `light` line from an older version still works when `notes` is missing. With
+neither, the script uses the two paid models above. A free model may train on
+its input, and a nightly job that silently falls back to one sends your session
+text there.
 
 Do not set the model in `dream/agents/*.md` for the job: `dream` passes `-m`,
 and that flag beats the agent's pinned model. Override the file path with
@@ -243,43 +260,45 @@ and that flag beats the agent's pinned model. Override the file path with
 - Each part is cut on its own: 1 000 characters for shared memory, 3 000 for a
   project file. Past that, the tail is dropped on a line boundary and the block
   says how much was dropped.
-- `dream-deep` is told to keep the files under 900 and 2 800 characters, below
-  the cuts. It deletes older entries to stay there, because a memory file that
-  only grows eventually loses its own tail.
+- The writer keeps a summary under 2 800 characters, below the cut.
 - One project's memory cannot squeeze out another's: the files share no budget.
-- Both agent runs pass `--archived`, so the dream sessions stay out of your
+- Every model call passes `--archived`, so the dream sessions stay out of your
   session lists.
 - A run takes a lock on `$DREAM_HOME/.dreams/run.lock`. A second run exits at
   once instead of interleaving writes, so the 04:30 timer cannot collide with a
   manual run.
-- The corpus goes back to each project's last successful run, and never further
-  than 24 hours. After missed nights, run `DREAM_SINCE_HOURS=96 dream` to widen
-  that window, for example to 96 hours.
-- The files are read on each request, never cached, so a nightly rewrite shows
-  up in the next turn at the cost of two small reads.
+- A project resumes after its last successful run, up to 14 days back. A project
+  seen for the first time starts 24 hours back; `DREAM_SINCE_HOURS=96 dream`
+  widens that to 96 hours.
+- Pages are never shortened by the job. Tidy them by hand when they get long.
+- A running session keeps the notes it started with. New notes show up in the
+  next session, or after a compaction. The block is still part of every request,
+  because a model call resends the whole context; keeping it identical is what
+  keeps the prompt cache valid. A server restart reads the files again.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `dream` | builds the corpus, then the light and deep passes |
-| `dream corpus` | only the corpus, no model, no cost |
+| `dream` | reads new sessions and writes the notes |
+| `dream corpus` | prints what would be sent, no model, no write |
 | `dream status` | one screen of state, read-only |
-| `dream discover` | lists the git repositories opencode saw but the project list omits |
-| `dream reset` | deletes memory, diary, staging and corpus under `DREAM_HOME` |
+| `dream discover` | lists the projects with recent sessions that the list does not follow |
+| `dream reset` | deletes every note and cursor under `DREAM_HOME` |
 
 `dream reset` asks for confirmation; add `--yes` to skip it. It never touches
 your projects, and it refuses a `DREAM_HOME` that does not look like a dream
 home. When `$DREAM_HOME` is a git repo, the preimage commits keep the old
 content one `git checkout` away.
 
-`dream-corpus` and `dream-status` stay installed as standalone commands; they do
-the same thing as the two subcommands.
+It is one binary, written in Blood; the sources are in `dream/*.blood`. Build it
+in a clone with `npm run build`. Blood breaks compatibility between releases, so
+`dream/package.blood` pins the version.
 
 The plugin also registers the `/dream` slash command. It asks the model to
-summarize the state printed by `dream-status` in three lines and name the one
-thing that looks wrong or missing. It runs the script from the package, or
-`dream-status` from `PATH` when `install.sh` copied the plugin file away from it.
+summarize the state printed by `dream status` in three lines and name the one
+thing that looks wrong or missing. It runs the binary built in a clone, else `dream` from
+`PATH`.
 The command is read-only and never starts the job.
 
 ## Test
@@ -298,16 +317,12 @@ JSONC parsing, project config precedence, toggling back on the next request,
 the one-time transition log, the child session and dream agent skips, and the
 options that override them. It also checks that the `/dream` command registers,
 embeds the status output in one prompt, and that a broken command API does not
-cost the memory hooks. Then the corpus checks: the dream's own sessions
-stay out, a labelled secret is redacted, a torn session export is skipped
-instead of fatal, and a git data directory gets a preimage commit before the
-deep pass. The last check proves `dream` and `dream corpus` exit 0 and write
-nothing while `home_memory` is enabled, and that `status`, `reset` and
-`discover` still work.
-
-The script checks pin `OPENCODE_FLAGS=-home_memory` and use a temporary
-`XDG_CONFIG_HOME`, so a host config with `home_memory: true` does not disable
-them.
+cost the memory hooks. Then `scripts/check-dream.mjs` runs the binary against a
+fake `opencode`: excluded projects, child sessions and secrets are never sent, a
+torn or lossy answer changes nothing, no summary line disappears, a session is
+not read twice, and two folders with the same name keep separate notes. It also proves
+that `dream` and `dream corpus` do nothing while `home_memory` is on. `blood test`
+covers the parsing and merging rules.
 
 ## Licence
 

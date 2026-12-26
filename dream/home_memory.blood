@@ -1,0 +1,40 @@
+namespace dream
+
+// experimental.home_memory (OpenCode) keeps its own notes. While it is on, dream stays off:
+// two jobs would read the same sessions and pay twice. The plugin resolves the flag the same way.
+
+fn Place.home_memory(p: Place, dir: str) -> bool needs { Os } {
+    let all = false
+    for raw in (std.sys.Env.var("OPENCODE_FLAGS") ?? "").split(",") {
+        let t = raw.trim()
+        if t == "home_memory" { return true }
+        if t == "-home_memory" { return false }
+        if t == "all" { all = true }
+    }
+    if all { return true }
+    let chain: Vec<str> = []
+    let here = dir.clone()
+    loop {
+        chain.push(if here == "/" { "" } else { here.clone() })
+        if here == "/" { break }
+        here = std.path.parent(here) ?? break
+        if here.is_empty() { here = "/" }
+    }
+    chain.reverse()
+    let dirs: Vec<str> = ["${p.config}/opencode"]
+    for d in chain { dirs.push(d.clone()) }
+    for d in chain { dirs.push("$d/.opencode") }
+    dirs.push("/etc/opencode")
+    let own: Option<bool> = Option.None
+    let every = false
+    for d in dirs {
+        for f in ["opencode.jsonc", "opencode.json"] {
+            let text = std.sys.Fs.read_text("$d/$f") ?? continue
+            let v = json(strip_jsonc(text)) ?? continue
+            let e = at(v, ["experimental"])
+            if e.get_view("home_memory") is .Some(x) { own = Option.Some(x.as_bool() ?? false) }
+            if e.get_view("all_flags") is .Some(x) { every = x.as_bool() ?? false }
+        }
+    }
+    own ?? every
+}

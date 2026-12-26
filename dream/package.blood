@@ -1,0 +1,10 @@
+/// `dream`: turns past OpenCode sessions into notes, one project at a time.
+Package {
+    name: "dream"
+    src: "."
+    entry: "dream.main"
+    toolchain: "0.0.23"
+    deps: [
+        Dep { name: "regex", source: .Blood }
+    ]
+}

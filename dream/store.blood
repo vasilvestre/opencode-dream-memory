@@ -1,0 +1,232 @@
+namespace dream
+
+// Files under $DREAM_HOME, the settings around them, and the programs dream calls.
+
+bundle Os = { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+
+const MINUTE: u64 = 60000000000
+
+struct Place { home: str, config: str, root: str, list: str, models: str, today: str }
+
+fn setting(name: str, otherwise: str) -> str needs { std.sys.Env } {
+    let v = std.sys.Env.var(name) ?? ""
+    if v.is_empty() { otherwise.clone() } else { v }
+}
+
+fn Place.find() -> Place needs { Os } {
+    let home = setting("HOME", "/")
+    let config = setting("XDG_CONFIG_HOME", "$home/.config")
+    let root = setting("DREAM_HOME", "$home/dreams")
+    Place {
+        root: if root.len() > 1 { std.text.strip_suffix(root, "/") ?? root } else { root },
+        list: setting("DREAM_PROJECTS", "$home/.config/opencode/dream-projects"),
+        models: setting("DREAM_MODELS", "$home/.config/opencode/dream-models"),
+        today: day_of(now_ms()), home, config,
+    }
+}
+
+fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000 }
+
+fn local_time(ms: i64) -> std.time.DateTime needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: ms * 1000000 }
+    std.time.local(t) ?? std.time.utc(t)
+}
+
+fn day_of(ms: i64) -> str needs { std.sys.Clock } { std.time.format_date(local_time(ms).date) }
+
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("dream: $line") }
+
+fn print(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+/// A missing file reads as empty. Any other failure stops: an unreadable note must not look like no note.
+fn read(path: str) -> str needs { std.sys.Fs } fails { Oops } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.NotFound { "" } else { fail Oops { why: "cannot read $path: ${kind.message()}" } }
+        std.Malformed { .. } => fail Oops { why: "$path is not UTF-8" }
+    }
+}
+
+fn write(path: str, text: str) needs { std.sys.Fs } fails { Oops } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        std.sys.write_text("$path.new", text)?
+        std.sys.Fs.rename("$path.new", path)?
+    } catch { std.sys.IoError { kind, .. } => fail Oops { why: "cannot write $path: ${kind.message()}" } }
+}
+
+/// Names in a folder, sorted; none when it does not exist.
+fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let found: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    for d in found { out.push(d.name.clone()) }
+    out.sort()
+    out
+}
+
+struct Ran { ok: bool, out: str, err: str }
+
+fn run(program: str, args: [str], cwd: str, budget: u64) -> Ran needs { std.sys.Process } {
+    let c = std.sys.command(program)
+    for a in args { std.sys.arg(mut c, a) }
+    if !cwd.is_empty() { std.sys.in_dir(mut c, cwd) }
+    std.sys.timeout(mut c, budget)
+    try {
+        let o = std.sys.Process.run_status(c)?
+        Ran { ok: o.status == std.sys.Exit.Code { code: 0 }, out: o.stdout.clone(), err: o.stderr.clone() }
+    } catch { std.sys.IoError { kind, .. } => Ran { ok: false, out: "", err: kind.message() } }
+}
+
+fn opencode(args: [str]) -> std.json.Value needs { std.sys.Process } fails { Oops } {
+    let r = run("opencode", args, "", 2 * MINUTE)
+    if !r.ok { fail Oops { why: "opencode ${args[0]} ${args[1]}: ${head(r.err.trim(), 200)}" } }
+    json(r.out)?
+}
+
+/// The history of $DREAM_HOME is the audit trail. Session text stays out of it.
+fn Place.commit(p: Place, message: str) needs { Os } {
+    if !run("git", ["-C", p.root.clone(), "rev-parse", "--git-dir"], "", MINUTE).ok { return }
+    let _ = run("git", ["-C", p.root.clone(), "add", "-A", "--", ".", ":!.dreams"], "", MINUTE)
+    if run("git", ["-C", p.root.clone(), "diff", "--cached", "--quiet"], "", MINUTE).ok { return }
+    if !run("git", ["-C", p.root.clone(), "commit", "-qm", message.clone()], "", MINUTE).ok { say("commit failed, check git in ${p.root}") }
+}
+
+// --- which projects
+
+struct Rules { keep: Vec<str>, drop: Vec<str> }
+
+fn without_comment(line: str) -> str { std.text.trim(line[0..line.find("#") ?? line.len()]) }
+
+/// dream-projects: a path or a glob per line, `!` excludes and always wins.
+fn Place.rules(p: Place) -> Rules needs { std.sys.Fs } fails { Oops } {
+    let text = try { std.sys.Fs.read_text(p.list)? } catch { _ => fail Oops { why: "no project list at ${p.list}" } }
+    let out = Rules { keep: [], drop: [] }
+    for raw in text.lines() {
+        let line = without_comment(raw)
+        if line.is_empty() { continue }
+        let drops = line.starts_with("!")
+        let rule = if drops { line[1..line.len()].trim() } else { line }
+        let full = if rule.starts_with("~/") { "${p.home}/${rule[2..rule.len()]}" } else { rule }
+        if drops { out.drop.push(full) } else { out.keep.push(full) }
+    }
+    out
+}
+
+fn Rules.drops(r: Rules, path: str) -> bool {
+    for g in r.drop { if glob(g, path) || glob(g, "$path/") { return true } }
+    false
+}
+
+fn Place.follows(p: Place, r: Rules, path: str) -> bool {
+    if r.drops(path) { return false }
+    if r.keep.contains(path) { return true }
+    // A wildcard never reaches scratch folders, caches or the notes themselves.
+    for g in ["/", "/tmp/*", "/var/tmp/*", "${p.home}/.cache/*", "${p.home}/.local/*", p.root.clone(), "${p.root}/*"] { if glob(g, path) { return false } }
+    for g in r.keep { if glob(g, path) { return true } }
+    false
+}
+
+/// A worktree shares the notes of its main repository, like the plugin.
+fn project_of(dir: str) -> str needs { std.sys.Process } {
+    let r = run("git", ["-C", dir.clone(), "rev-parse", "--path-format=absolute", "--git-common-dir"], "", MINUTE)
+    let common = r.out.trim()
+    if r.ok && common.ends_with("/.git") { std.path.parent(common) ?? dir.clone() } else { dir.clone() }
+}
+
+/// Two folders called the same never share notes. The plugin reads the same map.
+fn name_for(path: str, mut names: Map<str, str>) -> str {
+    for name in names.keys_view() { if (names.lookup(name) ?? "") == path { return name.clone() } }
+    let base = ""
+    let last = path[(std.text.rfind(path, "/") ?? 0)..path.len()]
+    for i in 0..last.len() {
+        let b = last.byte(i)
+        let plain = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 46 || b == 95 || b == 45
+        if b == 47 || (b == 46 && base.is_empty()) { continue }
+        // One dash per character, not per byte.
+        if plain { std.text.push_byte(mut base, b) } else if b < 128 || b >= 192 { base.push("-") }
+    }
+    if base.is_empty() { base = "home" }
+    let name = base.clone()
+    let n: u64 = 2
+    while names.contains(name) { name = "$base-$n"; n = n + 1 }
+    names.insert(name.clone(), path.clone())
+    name
+}
+
+fn Place.names(p: Place) -> Map<str, str> needs { std.sys.Fs } fails { Oops } {
+    let out: Map<str, str> = Map.new()
+    let text = read("${p.root}/projects.json")?
+    if text.is_empty() { return out }
+    if json(text)? is .Object { keys, values } { for i in 0..keys.len() { out.insert(keys[i].clone(), values[i].as_str() ?? "") } }
+    out
+}
+
+fn Place.save_names(p: Place, names: Map<str, str>) needs { std.sys.Fs } fails { Oops } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for n in names.keys_view() { w.field_str(n, names.lookup(n) ?? "") }
+    w.end_object()
+    let text = w.finish()
+    write("${p.root}/projects.json", "${std.json.format_pretty(text) ?? text}\n")?
+}
+
+// --- one project's files
+
+fn Place.load(p: Place, name: str) -> Notes needs { std.sys.Fs } fails { Oops } {
+    let dir = "${p.root}/projects/$name"
+    let memory = read("$dir/MEMORY.md")?
+    let out = Notes { summary: bullets(memory), pages: [] }
+    for f in names_in(dir) {
+        if f.ends_with(".md") && f != "MEMORY.md" { out.pages.push(Page { name: f[0..f.len() - 3].clone(), text: read("$dir/$f")? }) }
+    }
+    // A file written by hand can hold more than a list. Keep it whole, once.
+    let more = false
+    for l in memory.lines() {
+        let known = l.trim().is_empty() || l.starts_with("- ") || l.starts_with("# ") || l == "## Facts" || l == "## Procedures"
+        if !known { more = true }
+    }
+    if more && page_at(out.pages, "memory-before-pages").is_none() { out.pages.push(Page { name: "memory-before-pages", text: memory }) }
+    out
+}
+
+fn Place.save(p: Place, name: str, notes: Notes) needs { std.sys.Fs } fails { Oops } {
+    let dir = "${p.root}/projects/$name"
+    // Pages first: a crash in between leaves a note twice, never nowhere.
+    for page in notes.pages { if read("$dir/${page.name}.md")? != page.text { write("$dir/${page.name}.md", page.text)? } }
+    let memory = "# $name\n\n${std.text.join(notes.summary, "\n")}\n"
+    if read("$dir/MEMORY.md")? != memory { write("$dir/MEMORY.md", memory)? }
+}
+
+/// A preference that looks true everywhere waits for the user, who alone writes the shared MEMORY.md.
+fn Place.propose(p: Place, lines: Vec<str>) needs { std.sys.Fs } fails { Oops } {
+    let file = read("${p.root}/PROPOSED.md")?
+    let shared = read("${p.root}/MEMORY.md")?
+    let text = if file.is_empty() { "# Proposed for every project\n\nMove a line to MEMORY.md to accept it, delete it to refuse it.\n\n" } else { file.clone() }
+    let fresh = false
+    for l in lines { if !shared.contains(l) && !text.contains(l) { text.push("$l\n"); fresh = true } }
+    if fresh { write("${p.root}/PROPOSED.md", text)? }
+}
+
+/// Milliseconds since 1970 kept in a file under .dreams, or none.
+fn Place.mark(p: Place, name: str) -> Option<i64> needs { std.sys.Fs } fails { Oops } {
+    let n = std.num.parse_i64(read("${p.root}/.dreams/$name")?.trim()) ?? return Option.None
+    Option.Some(n)
+}
+
+fn Place.set_mark(p: Place, name: str, ms: i64) needs { std.sys.Fs } fails { Oops } { write("${p.root}/.dreams/$name", "$ms\n")? }
+
+test "names" {
+    let names: Map<str, str> = Map.new()
+    assert name_for("/x/app", mut names) == "app"
+    assert name_for("/y/app", mut names) == "app-2"
+    assert name_for("/x/app", mut names) == "app"
+    assert name_for("/x/.zol é", mut names) == "zol--"
+    assert name_for("/", mut names) == "home"
+}
+
+test "exclusions win" {
+    let p = Place { home: "/h", config: "", root: "/h/dreams", list: "", models: "", today: "" }
+    let r = Rules { keep: ["*", "/tmp/kept"], drop: ["/h/work/*"] }
+    assert p.follows(r, "/h/perso/a")
+    assert p.follows(r, "/tmp/kept")
+    for no in ["/h/work/a", "/h/work", "/tmp/a", "/h/dreams", "/h/.cache/x", "/"] { assert !p.follows(r, no) }
+}
