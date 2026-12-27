@@ -47,6 +47,12 @@ USER holds preferences that are true in every project, stated by the user in
 these conversations. The user approves them by hand. Most of the time there are
 none: leave USER out.
 
+A message that starts with "Tidy one page" is another task. Answer only with
+`=== PAGE` and the given name, the whole page rewritten shorter, then `=== END`.
+Merge duplicates, group by topic instead of by date, and drop what a later note
+contradicts. Keep every fact that still holds, with its paths, commands, values
+and dates.
+
 Always:
 - Think in English, and write new lines and pages in English, whatever the
   language of the conversations. Keep names, quotes and commands as they are.

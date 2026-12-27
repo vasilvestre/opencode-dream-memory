@@ -9,7 +9,8 @@ namespace dream
 const LOT: u64 = 25000         // bytes of conversation per model call
 const MESSAGE_MAX: u64 = 4000  // a longer message keeps its head and its tail
 const SESSION_MAX: u64 = 40000 // a longer session keeps its tail
-const PAGES_MAX: u64 = 20000   // existing pages shown to the model
+const PAGES_MAX: u64 = 20000   // existing pages shown to the model; a longer page is tidied
+const NOTE_MAX: u64 = 500      // one fact handed to `dream note`
 const HOUR: i64 = 3600000
 const CATCH_UP: i64 = 14 * 24 * 3600000
 
@@ -88,6 +89,11 @@ fn Place.model_list(p: Place) -> Vec<str> needs { std.sys.Fs } fails { Oops } {
     ["opencode-go/deepseek-v4.1-flash", "opencode-go/deepseek-v4-pro"]
 }
 
+/// -m because --agent does not carry a model, --archived to stay out of the session lists.
+fn Place.call(p: Place, model: str, title: str, prompt: str) -> Ran needs { Os } {
+    run("opencode", ["run", "--agent", "dream-notes", "-m", model.clone(), "--archived", "--title", title.clone(), prompt.clone()], p.root, 15 * MINUTE)
+}
+
 fn Place.ask(p: Place, name: str, notes: Notes, stored: Vec<str>, lot: str, c: Cleaner, mut user: Vec<str>) -> Notes needs { Os } fails { Oops } {
     let pages = ""
     let shown: u64 = 0
@@ -100,8 +106,7 @@ fn Place.ask(p: Place, name: str, notes: Notes, stored: Vec<str>, lot: str, c: C
     for model in p.model_list()? {
         let again = "" // says what was wrong; an identical prompt can get the same answer from a gateway cache
         for _ in 0..2 {
-            // -m because --agent does not carry a model, --archived to stay out of the session lists.
-            let r = run("opencode", ["run", "--agent", "dream-notes", "-m", model.clone(), "--archived", "--title", "dream $name ${p.today}", "$prompt$again"], p.root, 15 * MINUTE)
+            let r = p.call(model, "dream $name ${p.today}", "$prompt$again")
             if !r.ok { say("$name: $model failed: ${tail(r.err.trim(), 200)}"); break }
             try {
                 let a = parse(c.clean(r.out))?
@@ -169,10 +174,8 @@ fn Place.corpus(p: Place) -> u8 needs { Os } fails { Oops } {
 fn Place.write_all(p: Place) -> u8 needs { Os } fails { Oops } {
     let _ = p.rules()?
     try { std.sys.Fs.make_dir_all("${p.root}/.dreams/last-run")? } catch { std.sys.IoError { kind, .. } => fail Oops { why: "cannot write in ${p.root}: ${kind.message()}" } }
-    let lock = try { std.sys.Fs.open("${p.root}/.dreams/run.lock", std.sys.OpenHow.ReadWriteCreate)? } catch { std.sys.IoError { kind, .. } => fail Oops { why: "cannot lock ${p.root}: ${kind.message()}" } }
+    let lock = try { p.hold("run", std.os.FlockMode.ExclusiveNonBlocking)? } catch { Oops { why } => { say(why); return 0 } }
     defer { std.sys.Fs.close_quiet(move lock) }
-    let free = try std.sys.Fs.lock(lock, std.os.FlockMode.ExclusiveNonBlocking)
-    if free.is_err() { say("another run is in progress"); return 0 }
 
     let c = Cleaner.new()?
     let now = now_ms()
@@ -202,15 +205,90 @@ fn Place.write_all(p: Place) -> u8 needs { Os } fails { Oops } {
                 say("${w.name}: ${i + 1}/${parts.len()}")
                 notes = p.ask(w.name, notes, stored, parts[i], c, mut user)?
             }
-            p.save(w.name, notes)?
-            p.propose(user)?
+            p.finish(w.name, notes, stored, user)?
             // An unreadable session is reported once; retrying it forever would block the rest.
             p.set_mark("last-run/${w.name}", now)?
             p.commit("dream: ${w.name} ${p.today}")
+            p.tidy(w.name, c)?
         } catch { Oops { why } => { say("${w.name}: nothing written, $why"); failed = true } }
     }
     if failed { return 1 }
     p.set_mark("scanned", now)?
+    0
+}
+
+/// Saves a project, with the notes `dream note` added while the model was thinking.
+fn Place.finish(p: Place, name: str, notes: Notes, stored: Vec<str>, user: Vec<str>) needs { Os } fails { Oops } {
+    let lock = p.hold("notes", std.os.FlockMode.Exclusive)?
+    defer { std.sys.Fs.close_quiet(move lock) }
+    let late: Vec<str> = []
+    for l in p.load(name)?.summary { if !stored.contains(l) { late.push(l.clone()) } }
+    p.save(name, if late.is_empty() { notes } else { notes.with_first(late, p.today)? })?
+    p.propose(user)?
+}
+
+/// Rewrites the pages that outgrew what the model is shown. The text before stays in .dreams/before-tidy.
+fn Place.tidy(p: Place, name: str, c: Cleaner) needs { Os } fails { Oops } {
+    for page in p.load(name)?.pages {
+        let mark = "tidy/$name.${page.name}"
+        // A page that stays long is not paid for again until it has grown.
+        if page.name == "archive" || page.text.len() <= PAGES_MAX || page.text.len().to_i64() < (p.mark(mark)? ?? 0) + 5000 { continue }
+        say("$name: tidy ${page.name}")
+        let prompt = c.clean("Tidy one page. Project: $name. Today: ${p.today}.\n\n<page name=\"${page.name}\">\n${page.text}\n</page>\n\nAnswer with === PAGE ${page.name}, the whole page, then === END.")
+        let new = page.text.clone()
+        for model in p.model_list()? {
+            let r = p.call(model, "dream tidy $name ${p.today}", prompt)
+            if !r.ok { say("$name: $model failed: ${tail(r.err.trim(), 200)}"); continue }
+            try { new = tidied(page, c.clean(r.out))?; break } catch { Oops { why } => { say("$name: ${page.name} left as it is, $why") } }
+        }
+        if new != page.text {
+            write("${p.root}/.dreams/before-tidy/$name/${page.name}-${p.today}.md", page.text)?
+            write("${p.root}/projects/$name/${page.name}.md", new)?
+            p.commit("dream: tidy $name/${page.name}")
+        }
+        p.set_mark(mark, new.len().to_i64())?
+    }
+}
+
+/// One fact the user asked to keep, written now instead of at the next run.
+fn Place.note(p: Place, words: Vec<str>) -> u8 needs { Os } fails { Oops } {
+    let everywhere = false
+    let said: Vec<str> = []
+    for w in words { if w == "--everywhere" { everywhere = true } else { said.push(w.clone()) } }
+    let text = Cleaner.new()?.clean(std.text.join(said, " ").replace("\n", " ")).trim()
+    let fact = (std.text.strip_prefix(text, "- ") ?? text).trim()
+    if fact.is_empty() { fail Oops { why: "nothing to note, usage: dream note [--everywhere] \"one fact\"" } }
+    if fact.len() > NOTE_MAX { fail Oops { why: "one fact at a time, under $NOTE_MAX bytes" } }
+    let lock = p.hold("notes", std.os.FlockMode.Exclusive)?
+    defer { std.sys.Fs.close_quiet(move lock) }
+    if everywhere {
+        p.propose(["- $fact"])?
+        p.commit("dream: note for every project ${p.today}")
+        print("waiting for the user in ${p.root}/PROPOSED.md")
+        return 0
+    }
+    let path = project_of(std.sys.Fs.resolve(".") ?? "/")
+    if !p.follows(p.rules()?, path) { fail Oops { why: "$path is not followed in ${p.list}, nothing written" } }
+    let names = p.names()?
+    let name = ""
+    for n in names.keys_view() {
+        let owner = names.lookup(n) ?? ""
+        if owner == path { name = n.clone(); break }
+    }
+    if name.is_empty() {
+        // Only a run can tell a moved project from another one with the same name.
+        for n in names.keys_view() {
+            let owner = names.lookup(n) ?? ""
+            if base_of(owner) == base_of(path) && !there(owner) { fail Oops { why: "$path may be the moved $n, the next run settles it, nothing written" } }
+        }
+        let running = p.hold("run", std.os.FlockMode.ExclusiveNonBlocking)?
+        defer { std.sys.Fs.close_quiet(move running) }
+        name = name_for(path, mut names)
+        p.save_names(names)?
+    }
+    p.save(name, p.load(name)?.with_first(["- ${p.today}: $fact"], p.today)?)?
+    p.commit("dream: note $name ${p.today}")
+    print("noted in ${p.root}/projects/$name/MEMORY.md")
     0
 }
 
@@ -274,6 +352,7 @@ fn Place.reset(p: Place, yes: bool) -> u8 needs { Os } fails { Oops } {
 }
 
 const USAGE: str = r#"usage: dream            read new sessions, call the model, write notes
+       dream note TEXT  keep one fact now (--everywhere: propose it for every project)
        dream corpus     print what would be sent, no model, no write
        dream status     one screen of state, read-only
        dream discover   projects with recent sessions the list does not follow
@@ -286,12 +365,12 @@ fn start(args: Vec<str>) -> u8 needs { Os } fails { Oops } {
         "status" => p.status()?,
         "discover" => p.discover()?,
         "reset" => p.reset((args.get(1) ?? "") == "--yes")?,
-        "" | "corpus" => {
+        "" | "corpus" | "note" => {
             if p.home_memory(std.sys.Fs.resolve(".") ?? "/") {
                 say("disabled while experimental.home_memory is enabled in OpenCode, which keeps its own notes")
-                return 0
+                return if verb == "note" { 1 } else { 0 }
             }
-            if verb == "corpus" { p.corpus()? } else { p.write_all()? }
+            if verb == "note" { p.note(args.slice(1, args.len()))? } else if verb == "corpus" { p.corpus()? } else { p.write_all()? }
         }
         "help" | "-h" | "--help" => { print(USAGE); 0 }
         _ => { say("unknown command '$verb'"); std.sys.Stdio.eprintln(USAGE); 2 }

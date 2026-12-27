@@ -68,7 +68,11 @@ writes what the plugin reads.
 - **The model never writes a file.** `dream-notes` denies every tool and
   `dream` applies the answer. A line that leaves a summary goes to
   `archive.md`, a page only grows, a refused answer changes nothing and keeps the
-  cursor. Never let the model edit `$DREAM_HOME`.
+  cursor. The one exception is a page above `PAGES_MAX`: `tidy` replaces it, after
+  copying it to `.dreams/before-tidy`. Never let the model edit `$DREAM_HOME`.
+- **`dream note` can land during a run.** Every read-then-write of the notes holds
+  `notes.lock`, and `finish` merges what came in since. Never hold it during a
+  model call.
 - **One project per call.** A call carries the notes and sessions of one project,
   so nothing crosses from one client to another. Exclusions in `dream-projects`
   win over everything.
@@ -117,6 +121,7 @@ regression there produces no error, just lost memory.
 ```bash
 dream corpus   # free: prints what would be sent
 dream status   # free: read-only state
+dream note "x" # free: writes one fact in the current project
 dream          # one model call or more per project with new sessions
 dream reset    # wipe memory and history, keep the config files
 ```
