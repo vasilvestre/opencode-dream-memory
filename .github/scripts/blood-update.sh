@@ -65,17 +65,19 @@ for f in "${manifests[@]}"; do
         sed -i -E "s/^(Package[[:space:]]*\{[[:space:]]*)/\1toolchain: \"$target\", /" "$f"
     else
         awk -v v="$target" '{ print } /^[[:space:]]*entry:/ { print "    toolchain: \"" v "\"" }' "$f" > "$f.tmp"
-        mv "$f.tmp" "$f"
+        cat "$f.tmp" > "$f"
+        rm -f "$f.tmp"
     fi
 done
 
-old_re=${current//./\\.}
+old_re=${current//./[.]}
 while IFS= read -r file; do
     case "$file" in
         *package.lock|.github/workflows/*|*/bench/*|bench/*|*/film/*|film/*|*.json|*.tsv) continue ;;
     esac
     awk -v old="$old_re" -v new="$target" '{ if ($0 ~ /Node|benchmark|Median|median/) print; else { gsub(old, new); print } }' "$file" > "$file.tmp"
-    mv "$file.tmp" "$file"
+    cat "$file.tmp" > "$file"
+    rm -f "$file.tmp"
 done < <(git grep -Il -e "$current" -- . || true)
 
 for lock in "${locks[@]}"; do
