@@ -51,9 +51,19 @@ const ROOT_MAX = 1000;
 const PROJECT_MAX = 3000;
 const PAGES_LISTED = 25;
 
+// The npm package ships the plugin alone: never name a command that is not there.
+function hasDream() {
+  const dirs = [path.join(os.homedir(), '.local/bin'), ...(process.env.PATH ?? '').split(path.delimiter)];
+  return dirs.some((dir) => dir && fs.existsSync(path.join(dir, 'dream')));
+}
+
 const HEADER =
   'Cross-session memory, written by a nightly pass from earlier sessions and possibly stale. ' +
-  'Trust the repository and the live system over this block.';
+  'Trust the repository and the live system over this block.' +
+  (hasDream()
+    ? ' When the user asks you to remember something, run `dream note "one fact, in English"` from the project; ' +
+      'add --everywhere for a preference that holds in every project.'
+    : '');
 
 const CONFIG_NAMES = ['opencode.jsonc', 'opencode.json'];
 

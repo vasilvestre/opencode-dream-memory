@@ -108,6 +108,25 @@ fn Notes.merge(old: Notes, a: Answer, today: str, stored: Vec<str>) -> Notes fai
     Notes { summary, pages }
 }
 
+/// The same notes with `lines` on top. What no longer fits goes to the archive.
+fn Notes.with_first(n: Notes, lines: Vec<str>, today: str) -> Notes fails { Oops } {
+    let summary = lines.clone()
+    for l in n.summary { if !summary.contains(l) { summary.push(l.clone()) } }
+    n.merge(Answer { summary, pages: [], user: [] }, today, [])?
+}
+
+/// The rewritten page, refused when it is another one, torn, not shorter, or cut by more than three quarters.
+fn tidied(page: Page, text: str) -> str fails { Oops } {
+    let from = text.find("=== PAGE ") ?? fail Oops { why: "no page in the answer" }
+    let a = parse("=== SUMMARY\n- tidy\n${text[from..text.len()]}")?
+    if a.pages.len() != 1 || a.pages[0].name != page.name { fail Oops { why: "the answer is not this page" } }
+    let title = "# ${page.name}\n"
+    let body = a.pages[0].text
+    let new = if body.starts_with(title) { body.clone() } else { "$title\n$body" }
+    if new.len() >= page.text.len() || new.len() < page.text.len() / 4 { fail Oops { why: "${page.text.len()} bytes became ${new.len()}" } }
+    new
+}
+
 test "a page name is a plain file name" {
     assert page_name(" Deploy Steps.md") == "deploy-steps"
     assert page_name("../../x/MEMORY") == "x-memory"
@@ -132,6 +151,15 @@ test "no line is lost" {
     assert new.summary == ["- b", "- c"]
     assert new.pages[0].text == "# p\nold\n\n## Noted 2026-01-02\nnew\n"
     assert new.pages[1].text == "# archive\n\n## Noted 2026-01-02\n- a\n"
+}
+
+test "a tidied page is the same page, shorter" {
+    let page = Page { name: "p", text: "# p\n${std.text.repeat("same line\n", 20)}" }
+    assert tidied(page, "> model\n=== PAGE p\n${std.text.repeat("same line\n", 8)}=== END")?.starts_with("# p\n\nsame line\n")
+    for bad in ["", "=== PAGE p\nx\n=== END", "=== PAGE p\n${std.text.repeat("same line\n", 8)}", "=== PAGE q\n${std.text.repeat("same line\n", 8)}=== END", "=== PAGE p\n${std.text.repeat("same line\n", 30)}=== END"] {
+        let r = try tidied(page, bad)
+        assert r.is_err()
+    }
 }
 
 test "stored lines are guarded, drafts of the same run are not" {

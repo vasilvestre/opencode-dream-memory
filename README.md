@@ -111,7 +111,8 @@ time. The model has no tools: it only answers with text. `dream` checks that
 answer and writes the files itself:
 
 - a line that leaves the summary moves to `archive.md`, it is never deleted;
-- a page only grows;
+- a page only grows, until it passes 20 000 bytes. It is then rewritten shorter
+  in one extra call, and the text before stays in `.dreams/before-tidy/`;
 - an incomplete answer, or one that drops more than a third of the summary, is
   refused: nothing is written and the next run reads the same sessions again;
 - the summary stays under 2 800 characters, the overflow goes to `archive.md`;
@@ -120,6 +121,17 @@ answer and writes the files itself:
 
 A refused or failed project makes the run exit non-zero, so the timer reports
 it. The other projects are still written.
+
+### Keep something now
+
+```bash
+dream note "the staging port is 8123"        # top of this project's summary, no model call
+dream note --everywhere "prefers short answers"   # waits in PROPOSED.md
+```
+
+The injected block tells the agent to run it when you ask it to remember
+something. Secrets are redacted, and a project that `dream-projects` excludes is
+refused.
 
 ### Which projects
 

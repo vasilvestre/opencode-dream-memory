@@ -90,6 +90,15 @@ fn Place.commit(p: Place, message: str) needs { Os } {
     if !run("git", ["-C", p.root.clone(), "commit", "-qm", message.clone()], "", MINUTE).ok { say("commit failed, check git in ${p.root}") }
 }
 
+/// Taken around each short read-then-write of the notes: `dream note` can land in the middle of a run.
+fn Place.hold(p: Place, name: str, mode: std.os.FlockMode) -> std.os.Fd needs { Os } fails { Oops } {
+    try { std.sys.Fs.make_dir_all("${p.root}/.dreams")? } catch { std.sys.IoError { kind, .. } => fail Oops { why: "cannot write in ${p.root}: ${kind.message()}" } }
+    let lock = try { std.sys.Fs.open("${p.root}/.dreams/$name.lock", std.sys.OpenHow.ReadWriteCreate)? } catch { std.sys.IoError { kind, .. } => fail Oops { why: "cannot lock ${p.root}: ${kind.message()}" } }
+    let got = try std.sys.Fs.lock(lock, mode)
+    if got.is_err() { std.sys.Fs.close_quiet(move lock); fail Oops { why: "another run is in progress" } }
+    lock
+}
+
 // --- which projects
 
 struct Rules { keep: Vec<str>, drop: Vec<str> }
